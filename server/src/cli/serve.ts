@@ -1,3 +1,7 @@
+/**
+ * 生产启动入口：打开数据库、执行迁移，按环境变量装配鉴权/心跳/预览网关，
+ * 再启动 HTTP 与两个 WebSocket 端点，并处理退出信号。
+ */
 import { resolve } from "node:path";
 import { migrate, openDatabase } from "../db/index.ts";
 import { createHelmetServer } from "../server/index.ts";

@@ -1,3 +1,6 @@
+/**
+ * 极简路由表：按方法与 /:param 模式匹配请求，并把请求上下文注入 handler。
+ */
 import type { AuthService } from "../auth/service.ts";
 import type { AuthUser } from "../auth/roles.ts";
 import type { MediaGateway } from "../preview/gateway.ts";

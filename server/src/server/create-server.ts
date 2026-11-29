@@ -1,3 +1,7 @@
+/**
+ * 管理服务装配层：HTTP 路由、WebSocket 推送与信令、三角色鉴权、离线判定任务都在这里接起来。
+ * 对外只暴露 createHelmetServer，测试与生产共用同一套装配。
+ */
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   createServer,

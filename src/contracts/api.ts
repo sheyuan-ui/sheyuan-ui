@@ -1,6 +1,7 @@
 /**
  * T02 接口路径清单
  * 浏览器只调用管理服务，不向整个网段广播；设备细节由管理服务代理。
+ * T10 增补预览会话路径（preview）与 WebSocket 路径常量（WS_PATHS）。
  */
 
 export const API = {

@@ -1,3 +1,7 @@
+/**
+ * T10 测试：验证 WS 信令通道、offer/answer 协商、鉴权与预览会话生命周期。
+ * 用假网关替代 MediaMTX/Go2RTC，只测管理服务的编排逻辑。
+ */
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";

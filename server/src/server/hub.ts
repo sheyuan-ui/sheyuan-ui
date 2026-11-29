@@ -1,3 +1,7 @@
+/**
+ * 管理服务 → 浏览器的单向推送通道 /ws：按主题广播设备状态、事件、指令结果与上传进度。
+ * 与信令通道共用同一个 HTTP server，采用 noServer 模式由 create-server 统一分发。
+ */
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";

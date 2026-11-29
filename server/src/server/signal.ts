@@ -1,3 +1,7 @@
+/**
+ * T10 双向信令通道 /ws/signal：负责 trickle ICE 候选地址与关闭通知。
+ * 与 /ws 推送通道共用同一个 HTTP server，采用 noServer 模式由 create-server 统一分发。
+ */
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";

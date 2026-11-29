@@ -1,3 +1,7 @@
+/**
+ * 设备域接口：设备列表/详情/状态/会话查询，以及设备侧的注册、心跳、配对与配对码。
+ * 设备侧接口由设备令牌鉴权，不进入人账号角色矩阵。
+ */
 import { randomInt } from "node:crypto";
 import { API, WS_TOPICS } from "../../contracts/api.ts";
 import type { DeviceStatus, DeviceTaskState, WifiStatus } from "../../contracts/types.ts";

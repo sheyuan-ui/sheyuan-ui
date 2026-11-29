@@ -1,3 +1,7 @@
+/**
+ * 三角色权限矩阵：集中决定每条路由需要什么角色，避免各 handler 各写一份。
+ * 设备接口走设备令牌，预览接口按 viewer 放行，审计查询仅 admin。
+ */
 import { satisfies, type AuthUser, type Role } from "../../auth/roles.ts";
 import { HttpError } from "../http-errors.ts";
 

@@ -1,3 +1,7 @@
+/**
+ * T10 预览会话仓储：记录每次协商的 offer/answer、状态与过期时间。
+ * 媒体流不落库，这里只保存鉴权、审计、并发上限与超时清理所需的数据。
+ */
 import { randomUUID } from "node:crypto";
 import { NotFoundError, ValidationError } from "../db/errors.ts";
 import type { Db } from "../db/open.ts";
