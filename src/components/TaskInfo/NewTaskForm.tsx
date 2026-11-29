@@ -3,7 +3,6 @@ import { styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
 import type { DeviceRuntimeState } from "../../contracts/types";
 import AttachmentDialog, { type Attachment } from "./AttachmentPreview";
-
 export interface DeviceOption {
   id: string;
   alias?: string;
@@ -22,6 +21,8 @@ export interface NewTaskInput {
   leader: string;
   date: string;
   location: string;
+  /** 定位服务返回的精度（米）；手动填写为 null */
+  locationAccuracy?: number | null;
   deviceIds: string[];
   note: string;
   attachments: Attachment[];
@@ -34,6 +35,8 @@ interface NewTaskFormProps {
   onCreate: (input: NewTaskInput) => void;
   /** 正在提交服务端，禁用下发避免重复建任务 */
   submitting?: boolean;
+  /** 提交中上传附件的阶段提示，如「上传附件 1/2 · 40%」 */
+  uploadHint?: string | null;
 }
 
 const SITES = ["1号场区", "2号场区", "3号场区"];
@@ -57,6 +60,9 @@ const todayValue = (d = new Date()) => {
 };
 
 const selectable = (d: DeviceOption) => d.online && d.paired && d.state !== "fault";
+
+/** 附件需整包计算 SHA-256，限制与原文件在线预览上限一致 */
+const MAX_ATTACH_BYTES = 100 * 1024 * 1024;
 
 const defaultSelection = (devices: DeviceOption[]) =>
   devices.filter(selectable).map((d) => d.id);
@@ -101,6 +107,19 @@ const Optional = styled("i")({
   letterSpacing: 0.5,
   color: HUD.textDim,
   opacity: 0.8,
+});
+
+const GeoRow = styled("div")({
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  "& > input": { flex: 1, minWidth: 0 },
+});
+
+const GeoHint = styled("span")({
+  fontSize: 10.5,
+  letterSpacing: 0.4,
+  color: HUD.textDim,
 });
 
 const Input = styled("input")({
@@ -361,6 +380,7 @@ export default function NewTaskForm({
   runningIds = [],
   onCreate,
   submitting = false,
+  uploadHint = null,
 }: NewTaskFormProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const pickerRef = useRef<HTMLDivElement>(null);
@@ -372,9 +392,13 @@ export default function NewTaskForm({
   const [leader, setLeader] = useState("张三");
   const [date, setDate] = useState(todayValue);
   const [location, setLocation] = useState("");
+  const [locationAccuracy, setLocationAccuracy] = useState<number | null>(null);
+  const [geoNotice, setGeoNotice] = useState<string | null>(null);
+  const [locating, setLocating] = useState(false);
   const [deviceIds, setDeviceIds] = useState<string[]>(() => defaultSelection(devices));
   const [pickerOpen, setPickerOpen] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
   const [preview, setPreview] = useState<Attachment | null>(null);
   const [note, setNote] = useState("");
 
@@ -430,12 +454,41 @@ export default function NewTaskForm({
     setLeader("张三");
     setDate(todayValue());
     setLocation("");
+    setLocationAccuracy(null);
+    setGeoNotice(null);
+    setLocating(false);
     setDeviceIds(defaultSelection(devices));
     setPickerOpen(false);
     attachments.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     setAttachments([]);
+    setAttachNotice(null);
     setPreview(null);
     setNote("");
+  };
+
+  const locate = () => {
+    if (!("geolocation" in navigator)) {
+      setGeoNotice("当前浏览器不支持定位");
+      return;
+    }
+    if (!window.isSecureContext) {
+      setGeoNotice("当前地址不是安全上下文，浏览器不提供定位（需 HTTPS 或 localhost）");
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocation(`${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`);
+        setLocationAccuracy(Math.round(pos.coords.accuracy));
+        setGeoNotice(`已获取定位，精度约 ${Math.round(pos.coords.accuracy)} 米`);
+        setLocating(false);
+      },
+      (err) => {
+        setGeoNotice(err.code === err.PERMISSION_DENIED ? "已拒绝定位权限，请手动填写" : "定位失败，请手动填写");
+        setLocating(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+    );
   };
 
   const submit = () => {
@@ -448,6 +501,7 @@ export default function NewTaskForm({
       leader: leader.trim(),
       date,
       location: location.trim(),
+      locationAccuracy,
       deviceIds,
       note: note.trim(),
       attachments,
@@ -457,6 +511,7 @@ export default function NewTaskForm({
   const canSubmit =
     Boolean(site) &&
     Boolean(hall) &&
+    Boolean(scene) &&
     Boolean(batch.trim()) &&
     Boolean(leader.trim()) &&
     Boolean(date) &&
@@ -488,9 +543,9 @@ export default function NewTaskForm({
 
         <TwoCol>
           <Field>
-            <span>场景<Optional>（可选）</Optional></span>
+            <span>场景<Req>*</Req></span>
             <Select value={scene} onChange={(e) => setScene(e.target.value)}>
-              <option value="">不指定</option>
+              <option value="" disabled>请选择场景</option>
               {SCENES.map((s) => (
                 <option key={s} value={s}>{s}</option>
               ))}
@@ -600,13 +655,25 @@ export default function NewTaskForm({
           )}
         </Field>
 
-        <Field>
+        <Field as="div">
           <span>经纬度<Optional>（可选）</Optional></span>
-          <Input
-            value={location}
-            onChange={(e) => setLocation(e.target.value)}
-            placeholder="如 31.2304, 121.4737"
-          />
+          <GeoRow>
+            <Input
+              value={location}
+              onChange={(e) => {
+                setLocation(e.target.value);
+                setLocationAccuracy(null);
+                setGeoNotice(null);
+              }}
+              placeholder="如 31.2304, 121.4737"
+            />
+            <Action type="button" onClick={locate} disabled={locating}>
+              {locating ? "定位中…" : "获取定位"}
+            </Action>
+          </GeoRow>
+          <GeoHint>
+            坐标为当前网页设备的采集点，不代表各台头盔实时位置。{geoNotice ?? ""}
+          </GeoHint>
         </Field>
 
         <Field>
@@ -631,11 +698,21 @@ export default function NewTaskForm({
               multiple
               style={{ display: "none" }}
               onChange={(e) => {
-                const picked = Array.from(e.target.files ?? []).map<Attachment>((f) => ({
-                  name: f.name,
-                  url: URL.createObjectURL(f),
-                  mime: f.type,
-                }));
+                const pickedFiles = Array.from(e.target.files ?? []);
+                const oversize = pickedFiles.filter((f) => f.size > MAX_ATTACH_BYTES);
+                setAttachNotice(
+                  oversize.length > 0
+                    ? `${oversize.map((f) => f.name).join("、")} 超过 100 MB，未加入附件`
+                    : null,
+                );
+                const picked = pickedFiles
+                  .filter((f) => f.size <= MAX_ATTACH_BYTES)
+                  .map<Attachment>((f) => ({
+                    name: f.name,
+                    url: URL.createObjectURL(f),
+                    mime: f.type,
+                    file: f,
+                  }));
                 setAttachments((prev) => {
                   const known = new Set(prev.map((a) => a.name));
                   picked.forEach((a) => {
@@ -673,13 +750,15 @@ export default function NewTaskForm({
               ))}
             </AttachList>
           )}
+          {attachNotice && <Warn>{attachNotice}</Warn>}
+          {uploadHint && <Hint>{uploadHint}</Hint>}
         </Field>
       </Body>
 
       <Footer>
         <Action type="button" onClick={reset} disabled={submitting}>重置</Action>
         <Action type="button" $primary disabled={!canSubmit || submitting} onClick={submit}>
-          {submitting ? "下发中…" : "确认并下发"}
+          {submitting ? (uploadHint ?? "下发中…") : "确认并下发"}
         </Action>
       </Footer>
 

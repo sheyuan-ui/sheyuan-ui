@@ -1,5 +1,13 @@
 import { API } from "../contracts/api";
-import type { Command, Job, Page, Scenario, Session } from "../contracts/types";
+import type {
+  Command,
+  GeoPoint,
+  Job,
+  Page,
+  Scenario,
+  Session,
+  Upload,
+} from "../contracts/types";
 import { request } from "./client";
 
 export interface CreateJobPayload {
@@ -13,13 +21,7 @@ export interface CreateJobPayload {
     farm_name: string;
     house_id: string;
     house_name: string;
-    geo: {
-      lat: number;
-      lng: number;
-      accuracy_m: number;
-      source: "manual";
-      captured_at: string;
-    } | null;
+    geo: GeoPoint | null;
   };
   attachment_ids: string[];
   status: Job["status"];
@@ -44,15 +46,22 @@ export function createJob(payload: CreateJobPayload): Promise<Job> {
   return request<Job>(API.jobs, { json: payload });
 }
 
+/** 任务附件元数据（文件名/MIME/大小），供列表与预览展示 */
+export function fetchJobAttachments(jobId: string, signal?: AbortSignal): Promise<Upload[]> {
+  return request<Upload[]>(API.jobAttachments(encodeURIComponent(jobId)), { signal });
+}
+
 export function dispatchStartJob(
   deviceId: string,
   expectedStateVersion: number,
+  jobId: string,
 ): Promise<Command> {
   return request<Command>(API.commands, {
     json: {
       device_id: deviceId,
       action: "start_job",
       expected_state_version: expectedStateVersion,
+      job_id: jobId,
     },
   });
 }
