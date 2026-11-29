@@ -276,6 +276,21 @@ describe("任务与附件", () => {
   });
 
   test("追加附件后可读回，重复追加保持幂等", async () => {
+    const createdAt = await postJson(
+      "/api/uploads",
+      {
+        file_id: "file-attach-api-1",
+        owner_id: "tester",
+        kind: "job_meta",
+        file_name: "作业单.txt",
+        mime_type: "text/plain",
+        size_bytes: 0,
+        sha256: createHash("sha256").digest("hex"),
+      },
+      "upload-attach-1",
+    );
+    assert.equal(createdAt.status, 201);
+
     const added = await postJson(
       "/api/jobs/job-api-001/attachments",
       { file_id: "file-attach-api-1" },
@@ -295,6 +310,19 @@ describe("任务与附件", () => {
     assert.deepEqual((again.body.data as { attachment_ids: string[] }).attachment_ids, [
       "file-attach-api-1",
     ]);
+
+    const attachments = await call("/api/jobs/job-api-001/attachments");
+    assert.equal(attachments.status, 200);
+    const files = attachments.body.data as { file_id: string; file_name: string }[];
+    assert.equal(files[0]?.file_id, "file-attach-api-1");
+    assert.equal(files[0]?.file_name, "作业单.txt");
+
+    const missingUpload = await postJson(
+      "/api/jobs/job-api-001/attachments",
+      { file_id: "file-not-uploaded" },
+      "job-attach-missing",
+    );
+    assert.equal(missingUpload.status, 404);
 
     const fetched = await call("/api/jobs/job-api-001");
     assert.equal(fetched.status, 200);
@@ -328,6 +356,30 @@ describe("会话与事件复核", () => {
 
     const missing = await call("/api/sessions/sess-missing/events");
     assert.equal(missing.status, 404);
+
+    const pending = await call(
+      `/api/events?device_id=${DEMO_IDS.device}&review=pending&page_size=10`,
+    );
+    assert.equal(pending.status, 200);
+    const page = pending.body.data as {
+      items: { event_id: string }[];
+      page_size: number;
+      total: number;
+    };
+    assert.equal(page.page_size, 10);
+    assert.ok(page.total >= 1);
+    assert.ok(page.items.some((item) => item.event_id === DEMO_IDS.event));
+
+    const bySession = await call(`/api/events?session_id=${DEMO_IDS.session}`);
+    assert.equal(bySession.status, 200);
+    assert.ok(
+      (bySession.body.data as { items: { event_id: string }[] }).items.some(
+        (item) => item.event_id === DEMO_IDS.event,
+      ),
+    );
+
+    const badReview = await call("/api/events?review=bogus");
+    assert.equal(badReview.status, 400);
   });
 
   test("复核写入结论与留痕，原始 AI 字段不变", async () => {
@@ -476,6 +528,11 @@ describe("指令与乐观锁", () => {
     const fetched = await call(`/api/commands/${command.command_id}`);
     assert.equal(fetched.status, 200);
     assert.equal((fetched.body.data as { command_id: string }).command_id, command.command_id);
+
+    const listed = await call(`/api/commands?device_id=${DEMO_IDS.device}&limit=10`);
+    assert.equal(listed.status, 200);
+    const commands = listed.body.data as { command_id: string }[];
+    assert.ok(commands.some((item) => item.command_id === command.command_id));
 
     const unknown = await postJson(
       "/api/commands",
@@ -645,6 +702,8 @@ describe("上传分块、校验与推送", () => {
         file_id: "file-api-001",
         owner_id: DEMO_IDS.device,
         kind: "event_clip",
+        file_name: "hello.txt",
+        mime_type: "text/plain",
         size_bytes: content.length,
         sha256,
         chunk_size: 5,
@@ -654,9 +713,13 @@ describe("上传分块、校验与推送", () => {
     assert.equal(created.status, 201);
     const upload = created.body.data as {
       status: string;
+      file_name: string;
+      mime_type: string;
       progress: { total_chunks: number; uploaded_chunks: number; chunk_size: number };
     };
     assert.equal(upload.status, "pending");
+    assert.equal(upload.file_name, "hello.txt");
+    assert.equal(upload.mime_type, "text/plain");
     assert.equal(upload.progress.total_chunks, 3);
     assert.equal(upload.progress.chunk_size, 5);
 
@@ -705,6 +768,9 @@ describe("上传分块、校验与推送", () => {
     });
     assert.equal(replay.status, 200);
 
+    const beforeVerify = await fetch(`${baseUrl}/api/uploads/file-api-001/content`);
+    assert.equal(beforeVerify.status, 409);
+
     const completed = await fetch(`${baseUrl}/api/uploads/file-api-001/complete`, {
       method: "POST",
       headers: { "idempotency-key": "upload-complete-1" },
@@ -715,6 +781,12 @@ describe("上传分块、校验与推送", () => {
 
     const fetched = await call("/api/uploads/file-api-001");
     assert.equal((fetched.body.data as { status: string }).status, "verified");
+
+    const contentRes = await fetch(`${baseUrl}/api/uploads/file-api-001/content`);
+    assert.equal(contentRes.status, 200);
+    assert.ok(contentRes.headers.get("content-type")?.startsWith("text/plain"));
+    assert.match(contentRes.headers.get("content-disposition") ?? "", /hello\.txt/);
+    assert.equal(await contentRes.text(), "hello helmet");
 
     socket.close();
   });
