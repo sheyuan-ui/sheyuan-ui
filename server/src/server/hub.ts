@@ -1,4 +1,5 @@
-import type { Server as HttpServer } from "node:http";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import { WS_TOPICS } from "../contracts/api.ts";
 
@@ -24,17 +25,29 @@ export interface HubOptions {
  * 管理服务 → 浏览器的推送通道。
  * 连接时可用 ?topics=device.status,upload.progress 指定主题，缺省订阅全部。
  * 消息格式：{ topic, data, sent_at }
+ *
+ * 与信令通道共用同一个 HTTP server，挂载的 upgrade 监听会互相抢连接，
+ * 因此这里用 noServer 模式，由 create-server 按路径统一分发。
  */
 export class Hub {
+  readonly path: string;
   private readonly wss: WebSocketServer;
   private readonly states = new WeakMap<WebSocket, ClientState>();
   private readonly token: string | undefined;
 
-  constructor(server: HttpServer, options: HubOptions = {}) {
+  constructor(options: HubOptions = {}) {
     this.token = options.token;
-    this.wss = new WebSocketServer({ server, path: options.path ?? "/ws" });
+    this.path = options.path ?? "/ws";
+    this.wss = new WebSocketServer({ noServer: true });
     this.wss.on("connection", (socket, request) => {
-      this.handleConnection(socket, request.url ?? "/ws");
+      this.handleConnection(socket, request.url ?? this.path);
+    });
+  }
+
+  /** 路径匹配后由统一升级分发器调用 */
+  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    this.wss.handleUpgrade(request, socket, head, (ws) => {
+      this.wss.emit("connection", ws, request);
     });
   }
 

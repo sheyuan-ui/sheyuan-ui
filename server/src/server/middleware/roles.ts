@@ -5,6 +5,12 @@ export type Policy = Role | "public" | "device";
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
+/** 预览只读画面：现场操作员常以最低权限账号看预览，按 viewer 放行 */
+const PREVIEW_ROUTES: readonly RegExp[] = [
+  /^\/api\/devices\/[^/]+\/preview\/offer$/,
+  /^\/api\/previews\/[^/]+$/,
+];
+
 const DEVICE_ROUTES: ReadonlyArray<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/api\/devices\/register$/ },
   { method: "POST", pattern: /^\/api\/devices\/[^/]+\/heartbeat$/ },
@@ -28,6 +34,7 @@ export function requiredPolicy(method: string, pathname: string): Policy {
   if (isDeviceRoute(method, pathname)) return "device";
   if (!pathname.startsWith("/api/")) return "public";
   if (pathname === "/api/audit") return "admin";
+  if (PREVIEW_ROUTES.some((pattern) => pattern.test(pathname))) return "viewer";
   return WRITE_METHODS.has(method.toUpperCase()) ? "operator" : "viewer";
 }
 

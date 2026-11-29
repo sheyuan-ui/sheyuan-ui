@@ -41,12 +41,15 @@ const app = createHelmetServer({
   deviceToken: process.env.HELMET_HUB_DEVICE_TOKEN,
   heartbeatIntervalMs: intEnv("HELMET_HUB_HEARTBEAT_INTERVAL_MS"),
   offlineTimeoutMs: intEnv("HELMET_HUB_OFFLINE_TIMEOUT_MS"),
+  // 预览网关读 HELMET_HUB_MEDIA_GATEWAY_URL / _TIMEOUT_MS / HELMET_HUB_ICE_SERVERS，未配置时为占位实现
+  previewTtlMs: intEnv("HELMET_HUB_PREVIEW_TTL_MS"),
   logger: (message) => console.error(message),
 });
 const address = await app.listen(port, host);
 
 console.log(`管理服务已启动：http://${host}:${address.port}`);
 console.log(`WebSocket：ws://${host}:${address.port}/ws`);
+console.log(`信令通道：ws://${host}:${address.port}/ws/signal`);
 console.log(`数据库：${dbPath}`);
 console.log(`上传目录：${uploadDir}`);
 

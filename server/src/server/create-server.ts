@@ -10,6 +10,7 @@ import type { AuthUser } from "../auth/roles.ts";
 import { AuthService } from "../auth/service.ts";
 import type { Db } from "../db/index.ts";
 import { nowIso } from "../db/time.ts";
+import { gatewayFromEnv, type MediaGateway } from "../preview/gateway.ts";
 import { createRepositories } from "../repos/index.ts";
 import { DEMO_HTML } from "./demo.ts";
 import { registerAllRoutes } from "./handlers/index.ts";
@@ -19,6 +20,7 @@ import { HttpError, toErrorPayload } from "./http-errors.ts";
 import { recordAccessDenied } from "./middleware/audit.ts";
 import { enforcePolicy, isDeviceRoute, requiredPolicy } from "./middleware/roles.ts";
 import { Router, type RequestContext, type RouteResult } from "./router.ts";
+import { SignalChannel } from "./signal.ts";
 import { createOfflineSweeper, type OfflineSweeper } from "./sweeper.ts";
 
 export interface HelmetServerOptions {
@@ -44,11 +46,17 @@ export interface HelmetServerOptions {
   heartbeatIntervalMs?: number;
   /** 超过该时长未心跳判离线，默认 15 秒 */
   offlineTimeoutMs?: number;
+  /** 预览协商网关；未提供时按 HELMET_HUB_MEDIA_GATEWAY_URL 选择实现 */
+  mediaGateway?: MediaGateway;
+  /** 预览会话有效期，默认 120 秒 */
+  previewTtlMs?: number;
 }
 
 export interface HelmetServer {
   server: Server;
   hub: Hub;
+  /** 双向信令通道（/ws/signal）：trickle ICE 与关闭通知 */
+  signal: SignalChannel;
   /** 心跳超时判定任务：listen 时启动，close 时停止；run() 可手动触发一次 */
   sweeper: OfflineSweeper;
   listen(port?: number, host?: string): Promise<AddressInfo>;
@@ -124,7 +132,29 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
   const server = createServer((req, res) => {
     void handleRequest(req, res);
   });
-  const hub = new Hub(server, { token: options.token });
+  const hub = new Hub({ token: options.token });
+  const mediaGateway = options.mediaGateway ?? gatewayFromEnv();
+  const signal = new SignalChannel({
+    authService,
+    repos,
+    gateway: mediaGateway,
+    requireAuth: options.requireAuth,
+    logger: options.logger,
+  });
+  // 两个 WebSocket 端点共用同一个 HTTP server：按路径统一分发 upgrade
+  server.on("upgrade", (req, socket, head) => {
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (pathname === hub.path) {
+      hub.handleUpgrade(req, socket, head);
+      return;
+    }
+    if (pathname === signal.path) {
+      signal.handleUpgrade(req, socket, head);
+      return;
+    }
+    socket.destroy();
+  });
+  const previewTtlMs = options.previewTtlMs ?? 120_000;
   const deviceToken = normalizeToken(options.deviceToken ?? process.env.HELMET_HUB_DEVICE_TOKEN);
   const sweeper = createOfflineSweeper(repos, hub, {
     heartbeatIntervalMs: options.heartbeatIntervalMs,
@@ -152,7 +182,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
     res.setHeader("access-control-allow-origin", corsOrigin);
-    res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
+    res.setHeader("access-control-allow-methods", "GET,POST,DELETE,OPTIONS");
     res.setHeader(
       "access-control-allow-headers",
       "Content-Type, Authorization, Idempotency-Key, X-Request-Id, X-Actor-Id, X-Device-Token",
@@ -224,6 +254,8 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
           heartbeatIntervalMs: sweeper.heartbeatIntervalMs,
           offlineTimeoutMs: sweeper.offlineTimeoutMs,
         },
+        mediaGateway,
+        previewTtlMs,
       };
       const result: RouteResult = await match.handler(ctx);
       sendJson(res, result.status, { data: result.data, request_id: requestId }, result.headers);
@@ -262,6 +294,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
   return {
     server,
     hub,
+    signal,
     sweeper,
     listen(port = 8080, host = "0.0.0.0") {
       return new Promise<AddressInfo>((resolve, reject) => {
@@ -282,6 +315,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     async close() {
       sweeper.stop();
       hub.close();
+      signal.close();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
         server.closeIdleConnections();

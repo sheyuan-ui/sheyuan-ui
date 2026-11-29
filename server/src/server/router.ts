@@ -1,5 +1,6 @@
 import type { AuthService } from "../auth/service.ts";
 import type { AuthUser } from "../auth/roles.ts";
+import type { MediaGateway } from "../preview/gateway.ts";
 import type { Hub } from "./hub.ts";
 import type { Repositories } from "../repos/index.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -24,6 +25,10 @@ export interface RequestContext {
   authService: AuthService;
   /** 设备心跳与离线判定策略，注册/心跳响应按此告知设备 */
   devicePolicy: DevicePolicy;
+  /** 预览协商网关；未配置时为占位实现，调用会明确报 media_gateway_unconfigured */
+  mediaGateway: MediaGateway;
+  /** 预览会话有效期（毫秒），超时未协商成功的记录会被判定失败 */
+  previewTtlMs: number;
 }
 
 export interface DevicePolicy {

@@ -16,6 +16,8 @@ export const API = {
   pairCode: "/api/devices/pair-code",
   pair: "/api/devices/pair",
   previewOffer: (deviceId: string) => `/api/devices/${deviceId}/preview/offer`,
+  /** 预览会话查询与关闭（T10） */
+  preview: (id: string) => `/api/previews/${id}`,
 
   /* 任务与附件 */
   jobs: "/api/jobs",
@@ -45,6 +47,12 @@ export const WS_TOPICS = {
   deviceEvents: "device.events",
   commandResult: "command.result",
   uploadProgress: "upload.progress",
+} as const;
+
+/** WebSocket 路径（T10）：/ws 单向推送事件，/ws/signal 双向信令 */
+export const WS_PATHS = {
+  events: "/ws",
+  signal: "/ws/signal",
 } as const;
 
 /** 写接口必须携带的幂等头；重试不得产生重复任务或重复指令 */

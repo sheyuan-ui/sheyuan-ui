@@ -323,6 +323,43 @@ export interface Upload {
   last_error: string | null;
 }
 
+/* ------------------------------ 实时预览（T10） ------------------------------ */
+
+/** 预览会话状态：协商中 → 已建立 → 已关闭/失败 */
+export type PreviewState = "offering" | "active" | "closed" | "failed";
+
+/** 下发给浏览器的 ICE 配置，与 W3C RTCIceServer 对齐 */
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+/** 协商成功应答：答案 SDP 与信令地址，媒体流不经过管理服务 */
+export interface PreviewAnswer {
+  preview_id: string;
+  device_id: DeviceId;
+  answer_sdp: string;
+  answer_type: "answer";
+  ice_servers: IceServerConfig[];
+  expires_at: ISODateTime;
+  /** 浏览器应连接的 /ws/signal 地址（trickle ICE 与关闭） */
+  signal_url: string;
+  created_at: ISODateTime;
+}
+
+/** 预览会话视图：不含 SDP 正文，供状态查询与关闭返回 */
+export interface PreviewView {
+  preview_id: string;
+  device_id: DeviceId;
+  session_id: SessionId | null;
+  state: PreviewState;
+  created_at: ISODateTime;
+  expires_at: ISODateTime;
+  closed_at: ISODateTime | null;
+  failure: string | null;
+}
+
 /* ------------------------------ 通用 ------------------------------ */
 
 export interface PageQuery {
