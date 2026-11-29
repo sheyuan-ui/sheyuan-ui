@@ -1,7 +1,3 @@
-/**
- * T10 预览协商接口：POST /api/devices/:id/preview/offer 发起协商，
- * GET/DELETE /api/previews/:id 查询与关闭；设备离线直接拒绝，成功与失败均写审计。
- */
 import { API } from "../../contracts/api.ts";
 import type { PreviewAnswer, PreviewView } from "../../contracts/types.ts";
 import type { PreviewRecord } from "../../repos/previews.ts";

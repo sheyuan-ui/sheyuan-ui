@@ -2,8 +2,6 @@
  *  vendored：sheyuan-ui/sheyuan-ui @ 9ea16e1，T05 增补设备注册与心跳路径
  *  路由与 WS 主题以本文件为准，不在实现里另写字符串。
  *
- *  T10 增补预览协商与预览会话路径（previewOffer / preview / WS_PATHS）。
- *
  * T02 接口路径清单
  * 浏览器只调用管理服务，不向整个网段广播；设备细节由管理服务代理。
  */

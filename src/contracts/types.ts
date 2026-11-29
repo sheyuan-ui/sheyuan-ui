@@ -2,7 +2,6 @@
  * T02 数据契约：设备、任务、会话、事件、指令、上传
  * 字段与《总体设计说明 V1.0》§7.7 对齐，前端、管理服务、设备三方共用。
  * 统一 snake_case，便于直接序列化入库与接口传输；时间统一 UTC ISO 8601。
- * T10 增补实时预览相关类型（PreviewAnswer / PreviewView / IceServerConfig）。
  */
 
 export type ISODateTime = string;

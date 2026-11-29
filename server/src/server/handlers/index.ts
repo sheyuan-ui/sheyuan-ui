@@ -1,6 +1,3 @@
-/**
- * 路由注册入口：按领域把各组 handler 挂到 Router 上，注册顺序即匹配优先级。
- */
 import type { Router } from "../router.ts";
 import { registerAuthRoutes } from "./auth.ts";
 import { registerCommandRoutes } from "./commands.ts";

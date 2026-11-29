@@ -1,6 +1,3 @@
-/**
- * 仓储汇总入口：集中实例化各表仓储，供路由与业务层通过 ctx.repos 取用。
- */
 import type { Db } from "../db/open.ts";
 import { AuditRepository } from "./audit.ts";
 import { CommandRepository } from "./commands.ts";
