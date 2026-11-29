@@ -1,3 +1,7 @@
+/**
+ * T10 媒体网关适配层：把浏览器的 SDP offer 交给媒体网关（MediaMTX / Go2RTC），换回 answer。
+ * 只做协商与信令转发，不搬运媒体流；未配置网关时用占位实现明确报错。
+ */
 import type { IceServerConfig } from "../contracts/types.ts";
 import { HttpError } from "../server/http-errors.ts";
 
