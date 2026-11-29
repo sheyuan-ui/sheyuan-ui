@@ -29,6 +29,8 @@ export function requiredPolicy(method: string, pathname: string): Policy {
   if (isDeviceRoute(method, pathname)) return "device";
   if (!pathname.startsWith("/api/")) return "public";
   if (pathname === "/api/audit") return "admin";
+  // 账号开设、停用、改密与删除都只归管理员
+  if (pathname === "/api/users" || pathname.startsWith("/api/users/")) return "admin";
   return WRITE_METHODS.has(method.toUpperCase()) ? "operator" : "viewer";
 }
 

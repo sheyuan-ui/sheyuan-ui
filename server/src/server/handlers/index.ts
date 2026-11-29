@@ -8,9 +8,11 @@ import { registerEventRoutes } from "./events.ts";
 import { registerJobRoutes } from "./jobs.ts";
 import { registerSessionRoutes } from "./sessions.ts";
 import { registerUploadRoutes } from "./uploads.ts";
+import { registerUserRoutes } from "./users.ts";
 
 export function registerAllRoutes(router: Router): void {
   registerAuthRoutes(router);
+  registerUserRoutes(router);
   registerDeviceRoutes(router);
   registerDeviceCodeRoutes(router);
   registerJobRoutes(router);
