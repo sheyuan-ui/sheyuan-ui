@@ -187,7 +187,7 @@ ws://<现场机器 IP>:8080/ws
 | Job | job_id、farm_id、house_id、scenario、batch_id、owner_name、location、attachment_ids、status、remark、created_at |
 | Session | session_id、job_id、device_id、operator_id、started_at、ended_at、status、clock_quality、clock_offset_ms、score |
 | Event | event_id、session_id、time{device_monotonic_ms, utc}、action、confidence、rule_id、evaluability、clip{start_ms,end_ms}、review |
-| Command | command_id、device_id、session_id、expected_state_version、action、issued_at、expires_at、result{state,code,message,finished_at} |
+| Command | command_id、device_id、session_id、job_id、expected_state_version、action、issued_at、expires_at、result{state,code,message,finished_at} |
 | Upload | file_id、owner_id、job_id、session_id、kind、size_bytes、sha256、progress、status、cloud_receipt、attempts、last_error |
 | EvaluationReport | task_id、scene、total_score、score_status、operations[]、score_version、received_at |
 
@@ -280,11 +280,13 @@ ws://<现场机器 IP>:8080/ws
 
 | 方法 | 路径 | 权限 | 请求 | 响应 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/commands` | operator | device_id、action、expected_state_version、session_id?、ttl_ms? | 201 Command |
+| POST | `/api/commands` | operator | device_id、action、expected_state_version、session_id?、job_id?、ttl_ms? | 201 Command |
 | GET | `/api/commands/:id` | viewer | — | Command |
+| GET | `/api/devices/:id/commands` | device | wait?（0–25 秒）、limit?（1–50） | `{ server_time, commands }`，每条含 `job` 快照或 null |
 
 `action`：start_job / pause_job / resume_job / end_job / snapshot / sync_time / reboot。
 `expected_state_version` 与设备当前版本不一致返回 409（`details` 带双方版本）；`ttl_ms` 默认 10000。
+`job_id` 可空，引用不存在的任务返回 404。取指令为长轮询，读接口幂等，设备按 `command_id` 去重。
 
 ### 5.5 上传
 

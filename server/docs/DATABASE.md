@@ -91,7 +91,9 @@ erDiagram
 
 ### 3.5 指令
 
-`command` 展开 `result`。状态迁移只允许从 `accepted` 进入终态
+`command` 展开 `result`，`job_id` 可空（`snapshot` / `sync_time` / `reboot` 不属于任务），
+外键 `ON DELETE SET NULL`；任务名与作业日期不落库，取指令时现拼快照。
+状态迁移只允许从 `accepted` 进入终态
 （`completed` / `rejected` / `timeout` / `failed`）；重复回执返回当前值。
 `expireOverdue()` 把已过 `expires_at` 的 `accepted` 改判 `timeout`，
 让界面能区分“超时”与“拒绝”。
@@ -131,8 +133,9 @@ erDiagram
 | 索引 | 支撑查询 |
 | --- | --- |
 | `device_status(last_seen)` | 离线扫描、总览排序 |
-| `command(device_id, issued_at)` | 单台指令历史 |
+| `command(device_id, issued_at)` | 单台指令历史、取指令 |
 | `command(result_state, expires_at)` | 超时清理 |
+| `command(job_id)` | 按任务追溯指令 |
 | `job(farm_id, house_id, created_at)` | 按场区/栋舍看任务 |
 | `session(device_id, started_at)`、`session(job_id)` | 单台会话、任务时间线 |
 | `event(session_id, device_monotonic_ms)` | 事件回看按视频时间排序 |
@@ -152,7 +155,7 @@ erDiagram
 | `jobs` | `create`、`get`、`addAttachment`、`updateStatus`、`list(filter)`、`listByDevice` |
 | `sessions` | `create`、`get`、`saveScore`、`end`、`list(filter)`、`listByJob`、`listByDevice`、`listScoreVersions` |
 | `events` | `insert`、`insertMany`、`get`、`listBySession`、`review`、`countByReview`、`listReviewHistory` |
-| `commands` | `create`、`get`、`setResult`、`expireOverdue`、`listByDevice`、`listBySession` |
+| `commands` | `create`、`get`、`setResult`、`expireOverdue`、`listPending`、`listByDevice`、`listBySession` |
 | `uploads` | `create`、`get`、`getChunkSize`、`getStoragePath`、`updateProgress`、`markUploading`、`markFailed`、`recordChunk`、`markIntegrityVerified`、`verify`、`archive`、`listByStatus`、`listByJob`、`listBySession` |
 | `idempotency` | `reserve`、`complete`、`release`、`cleanupExpired` |
 | `audit` | `append`、`list`、`listByTarget` |

@@ -51,7 +51,7 @@ npm run serve   # 默认 http://0.0.0.0:8080
 
 ## 3. 接口清单
 
-路径常量来自 `API`；认证相关路径来自 `AUTH_API`（见 `src/server/handlers/auth.ts`），不写入上游只读副本 `src/contracts/api.ts`。
+路径常量来自 `API`；认证与账号管理路径来自 `AUTH_API` / `USERS_API`（见 `src/server/handlers/auth.ts`、`users.ts`），不写入上游只读副本 `src/contracts/api.ts`。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -66,24 +66,34 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | GET | `/api/jobs` | 任务分页列表，支持场区/栋舍/批次/场景/状态/创建时间过滤 |
 | POST | `/api/jobs` | 创建任务，201 |
 | GET | `/api/jobs/{id}` | 任务详情 |
-| POST | `/api/jobs/{id}/attachments` | 追加附件 ID（`file_id`），重复追加幂等 |
+| GET | `/api/jobs/{id}/attachments` | 任务附件列表，按追加顺序返回 `Upload`（含 `file_name` / `mime_type`） |
+| POST | `/api/jobs/{id}/attachments` | 关联已登记的上传（`file_id`），重复追加幂等；上传不存在 404 |
 | GET | `/api/sessions` | 会话分页列表，支持 `job_id` / `device_id` / `status` / 开始时间过滤 |
 | GET | `/api/sessions/{id}` | 会话详情 |
 | GET | `/api/sessions/{id}/events` | 会话内事件，按 `device_monotonic_ms` 排序 |
+| GET | `/api/events` | 事件分页列表，按 `utc` 倒序；支持 `session_id` / `device_id` / `review` / `page` / `page_size` |
 | GET | `/api/sessions/{id}/evaluation?version=` | 评估报告，默认最新版；无报告 404 |
 | PUT | `/api/sessions/{id}/evaluation` | 导入算法评分报告，追加版本并同步会话评分 |
 | POST | `/api/events/{id}/review` | 人工复核，只改 `review_*` 并留痕 |
-| POST | `/api/commands` | 下发指令，201；版本不一致 409 |
+| POST | `/api/commands` | 下发指令，201；可带 `job_id` 关联任务；版本不一致 409 |
+| GET | `/api/commands` | 指令列表，按签发时间倒序；支持 `device_id` / `job_id` / `limit`（1–200） |
 | GET | `/api/commands/{id}` | 指令详情与执行结果 |
+| GET | `/api/devices/{id}/commands?wait=&limit=` | 设备长轮询领取待执行指令；设备令牌鉴权；`wait` 0–25 秒 |
 | POST | `/api/commands/{id}/result` | 设备回报执行结果（`completed` / `rejected` / `failed`）；设备令牌鉴权；重复回执幂等，终态冲突 409 |
-| POST | `/api/uploads` | 登记上传元数据，201 |
+| POST | `/api/uploads` | 登记上传元数据，201；可带 `file_name` / `mime_type` |
 | GET | `/api/uploads/{id}` | 上传进度与状态 |
+| GET | `/api/uploads/{id}/content` | 附件原文；仅 `verified` / `archived` 可读，未校验 409 |
 | POST | `/api/uploads/{id}/chunks?chunk_index=` | 上传一个分块（二进制） |
 | POST | `/api/uploads/{id}/complete` | 校验本地文件并置为 `verified` |
 | POST | `/api/auth/refresh` | 刷新并轮换令牌；旧令牌立即失效；公开 |
 | POST | `/api/auth/logout` | 吊销刷新令牌，幂等 |
 | GET | `/api/auth/me` | 当前身份：`user_id / username / display_name / role` |
 | GET | `/api/audit?limit=` | 审计流水，仅 `admin`；`limit` 1–500，默认 100 |
+| GET | `/api/users` | 账号列表，仅 `admin`；不含口令哈希 |
+| POST | `/api/users` | 开设账号 `{ username, role, password, display_name? }`，201；重复 409 |
+| PATCH | `/api/users/{id}` | 启用 / 停用 `{ status: "active" \| "disabled" }` |
+| POST | `/api/users/{id}/password` | 重置口令 `{ password }`，至少 8 位 |
+| DELETE | `/api/users/{id}` | 删除账号；刷新令牌级联清理 |
 | GET | `/healthz` | `{ status: "ok", now }`，不鉴权 |
 
 分页响应统一为 `{ items, page, page_size, total }`，默认 `page=1`、`page_size=50`，上限 200。
@@ -124,6 +134,52 @@ npm run serve   # 默认 http://0.0.0.0:8080
   `details` 含 `current_state` 与 `requested_state`。
 - 成功写入后推送 `command.result`；超过 `expires_at` 仍为 `accepted` 的指令由 sweeper 改判 `timeout` 并推送同一主题。
 
+### 4.2 设备取指令（长轮询）
+
+`GET /api/devices/{id}/commands?wait=25&limit=20`，需 `X-Device-Token`：
+
+- 返回该设备 `result_state = 'accepted'` 且 `expires_at > now` 的指令，按 `issued_at` 升序；`limit` 1–50，默认 20。
+- `wait` 为等待秒数，0–25，默认 0（立即返回）。等待期间有新指令立即返回，等满返回空数组。
+- 读接口幂等：领取不改变指令状态；同一指令可能被重复领到，设备按 `command_id` 去重。
+- 回执终态或已过期的指令不再返回；是否领取过不落库，超时仍由 sweeper 改判。
+- 唤醒为进程内实现，单实例有效；多实例部署需改为轮询或消息总线。
+
+```json
+{
+  "data": {
+    "server_time": "2026-11-28T02:10:00.000Z",
+    "commands": [
+      {
+        "command_id": "0b7f…",
+        "device_id": "helmet-01",
+        "session_id": null,
+        "job_id": "job-9c31…",
+        "expected_state_version": 12,
+        "action": "start_job",
+        "issued_at": "2026-11-28T02:10:00.000Z",
+        "expires_at": "2026-11-28T02:25:00.000Z",
+        "result": { "state": "accepted", "code": null, "message": null, "finished_at": null },
+        "job": {
+          "job_id": "job-9c31…",
+          "farm_name": "南场",
+          "house_name": "3 栋",
+          "batch_id": "B-2026-11",
+          "scenario": "broiler",
+          "owner_name": "李师傅",
+          "dispatched_at": "2026-11-28T02:10:00.000Z"
+        }
+      }
+    ]
+  },
+  "request_id": "…"
+}
+```
+
+- `job` 是取指令时现拼的快照，不落库；`job_id` 为空或任务已删除时为 `null`。
+- 快照字段取自 `job` 表已有列，`dispatched_at` 取指令 `issued_at`，不新增名称/日期字段。
+- `server_time` 供设备校时（会话 `clock_quality`）。
+- 浏览器打开 `GET /device` 即是手机设备模拟器，走同一套注册 → 心跳 → 取指令 → 回执。
+
 ## 5. 关键校验
 
 | 场景 | 行为 |
@@ -133,6 +189,9 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | 指令回执 `state` 为 `accepted` / `timeout` | 400 |
 | 指令回执 `device_id` 与指令归属不一致 | 400 |
 | 指令已终态，又回报不同结果 | 409，`details.current_state` |
+| 下发指令引用不存在的 `job_id` | 404 |
+| 取指令 `wait` 超过 25 | 按 25 截断；非法值 400 |
+| 取指令设备不存在 | 404 |
 | 配对码不存在 | 400 `INVALID_ARGUMENT` |
 | 配对码过期 | 400 `INVALID_ARGUMENT` |
 | 配对码已使用 | 409 `CONFLICT` |
@@ -151,8 +210,8 @@ npm run serve   # 默认 http://0.0.0.0:8080
 
 ## 6. 上传流程
 
-1. `POST /api/uploads` 登记 `size_bytes`、`sha256`、`kind`；
-   `chunk_size` 缺省 4 MiB（上限 64 MiB），服务端算出 `total_chunks`。
+1. `POST /api/uploads` 登记 `size_bytes`、`sha256`、`kind`，可带 `file_name` / `mime_type`
+   供附件列表与预览使用；`chunk_size` 缺省 4 MiB（上限 64 MiB），服务端算出 `total_chunks`。
 2. 按 `chunk_index` 从 0 开始 `POST .../chunks?chunk_index=N`，请求体为原始字节。
    落盘位置为 `<upload_dir>/<file_id>.part` 的第 `N * chunk_size` 字节。
 3. `POST .../complete`：确认分块收齐后计算本地文件 SHA-256；
@@ -160,6 +219,10 @@ npm run serve   # 默认 http://0.0.0.0:8080
 
 `cloud_receipt` 由云端校验回执写入（仓储 `verify()`），T02 未定义对应 HTTP 路径；
 无回执时不会出现 `archived`。
+
+4. `GET /api/uploads/{id}/content` 读取附件原文：只允许 `verified` / `archived`，
+   返回原始二进制并带 `content-type` 与 `content-disposition`（图片/PDF 为 `inline`）；
+   原文上限 100 MiB，超过返回 413。路径只取自库内 `storage_path`，不拼接请求参数。
 
 ## 7. WebSocket
 
@@ -213,7 +276,7 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | `src/cli/serve.ts` | 启动入口（自动迁移、优雅关闭） |
 
 集成测试见 `tests/api.test.ts`：响应外壳、幂等重放/冲突、乐观锁、配对、复核留痕、
-分块上传 + SHA-256、指令回执与超时、WebSocket 推送、令牌保护。
+事件/指令列表过滤、任务附件、分块上传 + SHA-256 + 原文下载、指令回执与超时、WebSocket 推送、令牌保护。
 
 ## 9. 认证与授权（T04）
 
@@ -226,8 +289,8 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | 请求 | 要求 |
 | --- | --- |
 | `POST /api/auth/login`、`POST /api/auth/refresh` | 公开 |
-| `POST /api/devices/register`、`POST /api/devices/{id}/heartbeat`、`POST /api/commands/{id}/result` | 设备令牌 `X-Device-Token` |
-| `GET /api/audit` | `admin` |
+| `POST /api/devices/register`、`POST /api/devices/{id}/heartbeat`、`GET /api/devices/{id}/commands`、`POST /api/commands/{id}/result` | 设备令牌 `X-Device-Token` |
+| `GET /api/audit`、`GET/POST/PATCH/DELETE /api/users*` | `admin` |
 | 其余 `GET /api/*` | `viewer` |
 | 其余写方法（`POST/PUT/PATCH/DELETE /api/*`） | `operator` |
 
@@ -239,6 +302,12 @@ npm run serve   # 默认 http://0.0.0.0:8080
 业务写接口（指令下发、配对、事件复核、评估导入 `evaluation.import`）的 `actor_id` / `actor_role` 由验签身份注入，
 演示占位 `X-Actor-Id` 只在未开启鉴权时回落到请求头。
 
-**建账号**：`npm run user -- create <用户名> <viewer|operator|admin>`，不传 `--password` 时生成随机口令并打印一次。
+**建账号**：管理员在「设置 → 账号」直接开设（`POST /api/users`，口令至少 8 位），也可用
+`npm run user -- create <用户名> <viewer|operator|admin>`，不传 `--password` 时生成随机口令并打印一次。
 
-测试见 `tests/auth.test.ts`：登录与口令校验、过期令牌、三角色放行与越权留痕、刷新轮换与复用检测、停用立即生效。
+**账号管理约束**：账号名 2–32 位（字母、数字、`.` `_` `-`，不区分大小写唯一）；停用立即生效
+（旧访问令牌下一次请求即 401，登录返回 403）；不能停用或删除当前登录账号；不能移除最后一个启用中的管理员；
+停用会吊销该账号全部刷新令牌。审计动作：`user.create`、`user.status`、`user.password`、`user.delete`。
+
+测试见 `tests/auth.test.ts` 与 `tests/users.test.ts`：登录与口令校验、三角色放行与越权留痕、刷新轮换与复用检测、
+停用立即生效、账号开设/停用/改密/删除后即可登录与被拒的完整链路。
