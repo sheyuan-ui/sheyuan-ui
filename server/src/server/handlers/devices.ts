@@ -4,12 +4,14 @@ import {
 } from "../../contracts/api.ts";
 import type { DeviceStatus, DeviceTaskState, WifiStatus } from "../../contracts/types.ts";
 import { nowIso } from "../../db/time.ts";
+import { withTransaction } from "../../db/transaction.ts";
 import { deriveDeviceState } from "../../device/state.ts";
 import type { Repositories } from "../../repos/index.ts";
 import { readJsonBody } from "../body.ts";
 import type { DeviceSummary } from "../dto.ts";
 import { HttpError } from "../http-errors.ts";
 import { requestFingerprint, withIdempotency } from "../idempotency.ts";
+import { applyHeartbeat } from "../session-derive.ts";
 import { queryInt } from "../query.ts";
 import type { Router } from "../router.ts";
 import { asObject, bool, enumOf, int, isoStr, nullableStr, str } from "../validate.ts";
@@ -187,6 +189,17 @@ export function registerDeviceRoutes(router: Router): void {
     const accepted = ctx.repos.devices.upsertStatus(status);
     const { presence, cameOnline } = ctx.repos.presence.markSeen(deviceId);
     const current = ctx.repos.devices.getStatus(deviceId);
+
+    // 回执丢失时靠心跳自报的 running/idle 补建或结束会话；只认已接受的新状态
+    if (accepted) {
+      withTransaction(ctx.repos.devices.db, () => {
+        applyHeartbeat(ctx.repos, {
+          deviceId,
+          taskState: status.task_state,
+          at: nowIso(),
+        });
+      });
+    }
     if (cameOnline) {
       const runtime = deriveDeviceState({ status: current, presence });
       ctx.hub.publish(WS_TOPICS.deviceStatus, {

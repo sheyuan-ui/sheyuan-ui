@@ -270,6 +270,8 @@ export interface Command {
   command_id: CommandId;
   device_id: DeviceId;
   session_id: SessionId | null;
+  /** 指令所属任务；snapshot/sync_time/reboot 为 null */
+  job_id: JobId | null;
   /** 下发时设备的状态版本，不匹配返回 409，防按键与网页同时操作 */
   expected_state_version: number;
   action: CommandAction;

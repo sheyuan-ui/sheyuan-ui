@@ -13,6 +13,20 @@ import { withTransaction } from "../db/transaction.ts";
 
 export type ScoreChangeReason = "initial" | "provisional" | "final" | "review" | "reanalysis";
 
+/** 会话起止来源：回执、心跳自报、离线宽限、人工操作 */
+export type SessionStartOrigin = "command" | "heartbeat" | "manual";
+export type SessionEndOrigin = "command" | "heartbeat" | "offline" | "manual";
+
+export interface SessionCreateMeta {
+  start_origin?: SessionStartOrigin;
+  start_command_id?: string | null;
+}
+
+export interface SessionEndMeta {
+  end_origin?: SessionEndOrigin;
+  end_command_id?: string | null;
+}
+
 export interface ScoreVersion {
   score: SessionScore;
   recorded_at: string;
@@ -102,7 +116,7 @@ export class SessionRepository {
     this.db = db;
   }
 
-  create(session: Session): Session {
+  create(session: Session, meta: SessionCreateMeta = {}): Session {
     const startedAt = toIso(session.started_at);
     const endedAt = session.ended_at === null ? null : toIso(session.ended_at);
     if (endedAt !== null && endedAt < startedAt) {
@@ -119,8 +133,9 @@ export class SessionRepository {
                status, clock_quality, clock_offset_ms,
                score_status, score_value, valid_event_count, coverage,
                rule_version, model_version, score_version,
+               start_origin, start_command_id,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             session.session_id,
@@ -139,6 +154,8 @@ export class SessionRepository {
             session.score.rule_version,
             session.score.model_version,
             session.score.score_version,
+            meta.start_origin ?? null,
+            meta.start_command_id ?? null,
             now,
             now,
           );
@@ -160,6 +177,30 @@ export class SessionRepository {
       .prepare("SELECT * FROM session WHERE session_id = ?")
       .get(sessionId) as unknown as SessionRow | undefined;
     return row ? toSession(row) : null;
+  }
+
+  /** 设备当前进行中的会话；正常至多一条（idx_session_active_device） */
+  findActiveByDevice(deviceId: string): Session | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM session WHERE device_id = ? AND status = 'active' ORDER BY started_at DESC LIMIT 1",
+      )
+      .get(deviceId) as unknown as SessionRow | undefined;
+    return row ? toSession(row) : null;
+  }
+
+  countActiveByJob(jobId: string): number {
+    return Number(
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM session WHERE job_id = ? AND status = 'active'")
+        .get(jobId)?.n ?? 0,
+    );
+  }
+
+  countByJob(jobId: string): number {
+    return Number(
+      this.db.prepare("SELECT COUNT(*) AS n FROM session WHERE job_id = ?").get(jobId)?.n ?? 0,
+    );
   }
 
   /**
@@ -211,15 +252,31 @@ export class SessionRepository {
     });
   }
 
-  end(sessionId: string, status: Exclude<SessionStatus, "active">, endedAt: string = nowIso()): Session {
+  end(
+    sessionId: string,
+    status: Exclude<SessionStatus, "active">,
+    endedAt: string = nowIso(),
+    meta: SessionEndMeta = {},
+  ): Session {
     const session = this.get(sessionId);
     if (!session) throw new NotFoundError("会话", sessionId);
     const ended = toIso(endedAt);
     if (ended < session.started_at) throw new ValidationError("ended_at 不能早于 started_at");
 
     this.db
-      .prepare("UPDATE session SET status = ?, ended_at = ?, updated_at = ? WHERE session_id = ?")
-      .run(status, ended, nowIso(), sessionId);
+      .prepare(
+        `UPDATE session SET
+           status = ?, ended_at = ?, end_origin = ?, end_command_id = ?, updated_at = ?
+         WHERE session_id = ?`,
+      )
+      .run(
+        status,
+        ended,
+        meta.end_origin ?? null,
+        meta.end_command_id ?? null,
+        nowIso(),
+        sessionId,
+      );
 
     const updated = this.get(sessionId);
     if (!updated) throw new NotFoundError("会话", sessionId);

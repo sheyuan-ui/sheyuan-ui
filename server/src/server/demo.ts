@@ -33,7 +33,9 @@ export const DEMO_HTML = `<!doctype html>
 </style>
 </head>
 <body>
-<header>helmet-hub 验证台 · 亲眼看到接口层的变化</header>
+<header>helmet-hub 验证台 · 亲眼看到接口层的变化
+  <a href="/device" style="float:right;color:#9fc4ff;font-size:13px">手机设备模拟器 →</a>
+</header>
 <main>
   <section id="authbar">
     <h2>登录</h2>

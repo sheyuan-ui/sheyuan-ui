@@ -87,6 +87,7 @@ export const mockCommand: Command = {
   command_id: "cmd-20261118-0055",
   device_id: "edge-01",
   session_id: "sess-20261118-0007",
+  job_id: "job-20261118-001",
   expected_state_version: 42,
   action: "pause_job",
   issued_at: "2026-11-18T10:31:02Z",

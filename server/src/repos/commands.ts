@@ -8,6 +8,7 @@ interface CommandRow {
   command_id: string;
   device_id: string;
   session_id: string | null;
+  job_id: string | null;
   expected_state_version: number;
   action: CommandAction;
   issued_at: string;
@@ -23,6 +24,7 @@ function toCommand(row: CommandRow): Command {
     command_id: row.command_id,
     device_id: row.device_id,
     session_id: row.session_id,
+    job_id: row.job_id,
     expected_state_version: row.expected_state_version,
     action: row.action,
     issued_at: row.issued_at,
@@ -36,6 +38,17 @@ function toCommand(row: CommandRow): Command {
   };
 }
 
+export interface CommandFilter {
+  device_id?: string;
+  job_id?: string;
+  limit?: number;
+}
+
+export interface CommandCreateMeta {
+  /** 下发人（人账号 user_id）；设备侧或共享令牌发起时为 null */
+  issued_by?: string | null;
+}
+
 export class CommandRepository {
   readonly db: Db;
 
@@ -43,7 +56,7 @@ export class CommandRepository {
     this.db = db;
   }
 
-  create(command: Command): Command {
+  create(command: Command, meta: CommandCreateMeta = {}): Command {
     if (toIso(command.expires_at) < toIso(command.issued_at)) {
       throw new ValidationError("expires_at 不能早于 issued_at");
     }
@@ -51,15 +64,17 @@ export class CommandRepository {
       this.db
         .prepare(
           `INSERT INTO command (
-             command_id, device_id, session_id, expected_state_version, action,
+             command_id, device_id, session_id, job_id, expected_state_version, action,
              issued_at, expires_at,
-             result_state, result_code, result_message, finished_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             result_state, result_code, result_message, finished_at,
+             issued_by, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           command.command_id,
           command.device_id,
           command.session_id,
+          command.job_id,
           command.expected_state_version,
           command.action,
           toIso(command.issued_at),
@@ -68,6 +83,7 @@ export class CommandRepository {
           command.result.code,
           command.result.message,
           command.result.finished_at === null ? null : toIso(command.result.finished_at),
+          meta.issued_by ?? null,
           nowIso(),
         );
     } catch (error) {
@@ -146,6 +162,18 @@ export class CommandRepository {
     return this.expireOverdueCommands(at).length;
   }
 
+  /** 设备待领指令：仍为 accepted 且未过期，按签发顺序返回 */
+  listPending(deviceId: string, at: string = nowIso(), limit = 20): Command[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM command
+         WHERE device_id = ? AND result_state = 'accepted' AND expires_at > ?
+         ORDER BY issued_at, command_id LIMIT ?`,
+      )
+      .all(deviceId, toIso(at), limit) as unknown as CommandRow[];
+    return rows.map(toCommand);
+  }
+
   listByDevice(deviceId: string, limit = 50): Command[] {
     const rows = this.db
       .prepare(
@@ -161,6 +189,31 @@ export class CommandRepository {
         "SELECT * FROM command WHERE session_id = ? ORDER BY issued_at, command_id",
       )
       .all(sessionId) as unknown as CommandRow[];
+    return rows.map(toCommand);
+  }
+
+  /** 刷新恢复用：按设备/任务倒序取最近指令，不要求至少一个过滤条件。 */
+  list(filter: CommandFilter = {}): Command[] {
+    const limit = filter.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new ValidationError("limit 必须在 1–200 之间");
+    }
+    const where: string[] = [];
+    const params: string[] = [];
+    if (filter.device_id !== undefined) {
+      where.push("device_id = ?");
+      params.push(filter.device_id);
+    }
+    if (filter.job_id !== undefined) {
+      where.push("job_id = ?");
+      params.push(filter.job_id);
+    }
+    const whereSql = where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM command${whereSql} ORDER BY issued_at DESC, command_id DESC LIMIT ?`,
+      )
+      .all(...params, limit) as unknown as CommandRow[];
     return rows.map(toCommand);
   }
 }

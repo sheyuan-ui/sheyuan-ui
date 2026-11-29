@@ -327,6 +327,7 @@ describe("设备令牌鉴权", () => {
       command_id: "cmd-token-001",
       device_id: "edge-token",
       session_id: null,
+      job_id: null,
       expected_state_version: 0,
       action: "snapshot",
       issued_at: new Date(now).toISOString(),

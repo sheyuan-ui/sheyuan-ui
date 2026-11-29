@@ -224,6 +224,7 @@ export const commandSchema = {
     "command_id",
     "device_id",
     "session_id",
+    "job_id",
     "expected_state_version",
     "action",
     "issued_at",
@@ -234,6 +235,8 @@ export const commandSchema = {
     command_id: { type: "string", minLength: 1 },
     device_id: { type: "string" },
     session_id: { type: ["string", "null"] },
+    /** 指令所属任务；snapshot/sync_time/reboot 为 null */
+    job_id: { type: ["string", "null"] },
     /** 乐观锁：与设备状态版本不一致返回 409 */
     expected_state_version: { type: "integer", minimum: 0 },
     action: {

@@ -12,6 +12,7 @@ import type { Db } from "../db/index.ts";
 import { nowIso } from "../db/time.ts";
 import { createRepositories } from "../repos/index.ts";
 import { DEMO_HTML } from "./demo.ts";
+import { DEVICE_SIM_HTML } from "./device-sim.ts";
 import { registerAllRoutes } from "./handlers/index.ts";
 import { readHeader } from "./headers.ts";
 import { Hub } from "./hub.ts";
@@ -44,6 +45,8 @@ export interface HelmetServerOptions {
   heartbeatIntervalMs?: number;
   /** 超过该时长未心跳判离线，默认 15 秒 */
   offlineTimeoutMs?: number;
+  /** 设备离线多久后结束进行中会话，默认 5 分钟 */
+  sessionOfflineGraceMs?: number;
   /** 指令超时判定轮询间隔，默认 1 秒 */
   commandSweepIntervalMs?: number;
 }
@@ -139,6 +142,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
   const sweeper = createOfflineSweeper(repos, hub, {
     heartbeatIntervalMs: options.heartbeatIntervalMs,
     offlineTimeoutMs: options.offlineTimeoutMs,
+    sessionOfflineGraceMs: options.sessionOfflineGraceMs,
     logger: options.logger,
   });
   const commandSweeper = createCommandSweeper(repos, hub, {
@@ -166,7 +170,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
     res.setHeader("access-control-allow-origin", corsOrigin);
-    res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
+    res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
     res.setHeader(
       "access-control-allow-headers",
       "Content-Type, Authorization, Idempotency-Key, X-Request-Id, X-Actor-Id, X-Device-Token",
@@ -188,6 +192,12 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
       if (url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(DEMO_HTML);
+        return;
+      }
+
+      if (url.pathname === "/device" || url.pathname === "/device/") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(DEVICE_SIM_HTML);
         return;
       }
 
@@ -296,6 +306,14 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
           server.off("error", onError);
           sweeper.start();
           commandSweeper.start();
+          // 启动即校正一次：重启前遗留的离线会话与开放性任务不必等下一个周期
+          try {
+            sweeper.run();
+          } catch (error) {
+            options.logger?.(
+              `启动校正失败：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           resolve(server.address() as AddressInfo);
         };
         server.once("error", onError);

@@ -8,6 +8,7 @@ const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const DEVICE_ROUTES: ReadonlyArray<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/api\/devices\/register$/ },
   { method: "POST", pattern: /^\/api\/devices\/[^/]+\/heartbeat$/ },
+  { method: "GET", pattern: /^\/api\/devices\/[^/]+\/commands$/ },
   { method: "POST", pattern: /^\/api\/commands\/[^/]+\/result$/ },
 ];
 

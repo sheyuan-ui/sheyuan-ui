@@ -610,6 +610,7 @@ describe("指令与乐观锁", () => {
       command_id: "cmd-expire-api-1",
       device_id: DEMO_IDS.device,
       session_id: null,
+      job_id: null,
       expected_state_version: 0,
       action: "reboot",
       issued_at: new Date(now - 3_000).toISOString(),
