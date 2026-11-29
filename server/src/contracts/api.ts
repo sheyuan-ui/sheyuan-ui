@@ -32,15 +32,19 @@ export const API = {
   sessions: "/api/sessions",
   session: (id: string) => `/api/sessions/${id}`,
   sessionEvents: (id: string) => `/api/sessions/${id}/events`,
+  events: "/api/events",
   eventReview: (id: string) => `/api/events/${id}/review`,
 
   /* 指令 */
   commands: "/api/commands",
   command: (id: string) => `/api/commands/${id}`,
+  /** 设备侧：长轮询领取待执行指令（X-Device-Token 鉴权），wait 为等待秒数 */
+  deviceCommands: (id: string) => `/api/devices/${id}/commands`,
 
   /* 上传 */
   uploads: "/api/uploads",
   upload: (id: string) => `/api/uploads/${id}`,
+  uploadContent: (id: string) => `/api/uploads/${id}/content`,
   uploadChunks: (id: string) => `/api/uploads/${id}/chunks`,
   uploadComplete: (id: string) => `/api/uploads/${id}/complete`,
 } as const;

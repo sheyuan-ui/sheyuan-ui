@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, open } from "node:fs/promises";
+import { mkdir, open, readFile, stat } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { dirname, join } from "node:path";
 import { API, WS_TOPICS } from "../../contracts/api.ts";
@@ -24,6 +24,15 @@ const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
 const MAX_CHUNK_SIZE = 64 * 1024 * 1024;
 const FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+/** 附件下载上限：整包读入内存，超过的文件要求走分块/设备侧通道 */
+const MAX_CONTENT_BYTES = 100 * 1024 * 1024;
+
+function contentDisposition(name: string | null, mime: string | null): string {
+  const fallback = name !== null && name.length > 0 ? name : "file";
+  const ascii = fallback.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const inline = mime === "application/pdf" || (mime?.startsWith("image/") ?? false);
+  return `${inline ? "inline" : "attachment"}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fallback)}`;
+}
 
 async function readChunk(req: IncomingMessage, limit: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -97,6 +106,8 @@ function buildUpload(value: unknown): Upload {
     job_id: nullableStr(input, "job_id"),
     session_id: nullableStr(input, "session_id"),
     kind: enumOf(input, "kind", KINDS),
+    file_name: nullableStr(input, "file_name"),
+    mime_type: nullableStr(input, "mime_type"),
     size_bytes: sizeBytes,
     sha256,
     progress: {
@@ -138,6 +149,54 @@ export function registerUploadRoutes(router: Router): void {
     const upload = ctx.repos.uploads.get(fileId);
     if (!upload) throw new HttpError("NOT_FOUND", `上传文件不存在：${fileId}`);
     return { status: 200, data: upload };
+  });
+
+  /**
+   * 附件原文：只读本服务落盘文件，不拼接用户输入路径。
+   * 未通过 SHA-256 校验的文件不提供下载，避免把损坏/伪造内容当成附件。
+   */
+  router.add("GET", API.uploadContent(":id"), async (ctx) => {
+    const fileId = ctx.params.id as string;
+    const upload = ctx.repos.uploads.get(fileId);
+    if (!upload) throw new HttpError("NOT_FOUND", `上传文件不存在：${fileId}`);
+    if (upload.status !== "verified" && upload.status !== "archived") {
+      throw new HttpError("CONFLICT", `文件尚未通过完整性校验：${fileId}`, {
+        status: upload.status,
+      });
+    }
+    const path = ctx.repos.uploads.getStoragePath(fileId);
+    if (path === null) throw new HttpError("NOT_FOUND", `文件原文不存在：${fileId}`);
+
+    let size: number;
+    try {
+      const info = await stat(path);
+      if (!info.isFile()) throw new HttpError("NOT_FOUND", `文件原文不存在：${fileId}`);
+      size = info.size;
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new HttpError("NOT_FOUND", `文件原文不存在：${fileId}`);
+      }
+      throw error;
+    }
+    if (size > MAX_CONTENT_BYTES) {
+      throw new HttpError("PAYLOAD_TOO_LARGE", "附件超过在线预览上限，请通过下载通道获取", {
+        size_bytes: String(size),
+        limit: String(MAX_CONTENT_BYTES),
+      });
+    }
+
+    const data = await readFile(path);
+    return {
+      status: 200,
+      data,
+      headers: {
+        "content-type": upload.mime_type ?? "application/octet-stream",
+        "content-disposition": contentDisposition(upload.file_name, upload.mime_type),
+        "content-length": String(size),
+        "cache-control": "private, max-age=60",
+      },
+    };
   });
 
   router.add("POST", API.uploadChunks(":id"), async (ctx) => {

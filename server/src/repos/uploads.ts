@@ -17,6 +17,8 @@ interface UploadRow {
   job_id: string | null;
   session_id: string | null;
   kind: UploadKind;
+  file_name: string | null;
+  mime_type: string | null;
   size_bytes: number;
   sha256: string;
   uploaded_bytes: number;
@@ -38,6 +40,8 @@ function toUpload(row: UploadRow): Upload {
     job_id: row.job_id,
     session_id: row.session_id,
     kind: row.kind,
+    file_name: row.file_name,
+    mime_type: row.mime_type,
     size_bytes: row.size_bytes,
     sha256: row.sha256,
     progress: {
@@ -70,11 +74,12 @@ export class UploadRepository {
       this.db
         .prepare(
           `INSERT INTO upload (
-             file_id, owner_id, job_id, session_id, kind, size_bytes, sha256,
+             file_id, owner_id, job_id, session_id, kind, file_name, mime_type,
+             size_bytes, sha256,
              uploaded_bytes, chunk_size, total_chunks, uploaded_chunks,
              status, receipt_id, receipt_verified_at, attempts, last_error,
              storage_path, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           upload.file_id,
@@ -82,6 +87,8 @@ export class UploadRepository {
           upload.job_id,
           upload.session_id,
           upload.kind,
+          upload.file_name,
+          upload.mime_type,
           upload.size_bytes,
           upload.sha256,
           upload.progress.uploaded_bytes,
@@ -276,6 +283,26 @@ export class UploadRepository {
   listByJob(jobId: string): Upload[] {
     const rows = this.db
       .prepare("SELECT * FROM upload WHERE job_id = ? ORDER BY created_at, file_id")
+      .all(jobId) as unknown as UploadRow[];
+    return rows.map(toUpload);
+  }
+
+  /** 关联到任务；已归属其它任务的文件保持原归属，避免一次上传被多任务改写。 */
+  linkToJob(fileId: string, jobId: string): void {
+    this.db
+      .prepare("UPDATE upload SET job_id = ?, updated_at = ? WHERE file_id = ? AND job_id IS NULL")
+      .run(jobId, nowIso(), fileId);
+  }
+
+  /** 任务附件按 job_attachment.position 排序；附件表与 upload 以 file_id 关联。 */
+  listForJob(jobId: string): Upload[] {
+    const rows = this.db
+      .prepare(
+        `SELECT u.* FROM job_attachment a
+         JOIN upload u ON u.file_id = a.file_id
+         WHERE a.job_id = ?
+         ORDER BY a.position, u.file_id`,
+      )
       .all(jobId) as unknown as UploadRow[];
     return rows.map(toUpload);
   }

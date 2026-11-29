@@ -313,6 +313,10 @@ export interface Upload {
   job_id: JobId | null;
   session_id: SessionId | null;
   kind: UploadKind;
+  /** 原始文件名；设备未上报时为 null */
+  file_name: string | null;
+  /** MIME 类型，供附件预览判断；未知为 null */
+  mime_type: string | null;
   size_bytes: number;
   sha256: string;
   progress: UploadProgress;

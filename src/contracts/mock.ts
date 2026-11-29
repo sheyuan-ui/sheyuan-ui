@@ -105,6 +105,8 @@ export const mockUpload: Upload = {
   job_id: "job-20261118-001",
   session_id: "sess-20261118-0007",
   kind: "event_clip",
+  file_name: "clip-0132.mp4",
+  mime_type: "video/mp4",
   size_bytes: 18_874_368,
   sha256: "9f2c4e1b7a5d0c3e8b6f1a2d4c5e7f9012345678abcdef0123456789abcdef01",
   progress: {

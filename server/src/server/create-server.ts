@@ -69,6 +69,12 @@ function sendJson(
     res.end();
     return;
   }
+  // 附件原文等二进制响应：headers 里必须带 content-type
+  if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
+    res.writeHead(status, headers);
+    res.end(body);
+    return;
+  }
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     ...headers,
@@ -234,7 +240,15 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         },
       };
       const result: RouteResult = await match.handler(ctx);
-      sendJson(res, result.status, { data: result.data, request_id: requestId }, result.headers);
+      // 附件原文直接回二进制，其余统一 { data, request_id } 包装
+      const isBinary =
+        Buffer.isBuffer(result.data) || result.data instanceof Uint8Array;
+      sendJson(
+        res,
+        result.status,
+        isBinary ? result.data : { data: result.data, request_id: requestId },
+        result.headers,
+      );
     } catch (error) {
       const payload = toErrorPayload(error);
       if (

@@ -274,6 +274,8 @@ export const uploadSchema = {
     "job_id",
     "session_id",
     "kind",
+    "file_name",
+    "mime_type",
     "size_bytes",
     "sha256",
     "progress",
@@ -290,6 +292,8 @@ export const uploadSchema = {
     kind: {
       enum: ["job_meta", "event_log", "screenshot", "event_clip", "full_recording"],
     },
+    file_name: { type: ["string", "null"] },
+    mime_type: { type: ["string", "null"] },
     size_bytes: { type: "integer", minimum: 0 },
     sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
     progress: {
