@@ -13,7 +13,7 @@ import type { DeviceOption } from "./components/TaskInfo/NewTaskForm";
 import LoginPage from "./components/Login/LoginPage";
 import { authApi, type AuthUser, type Role } from "./api";
 import { USE_MOCK } from "./api/client";
-import { useDevicesFeed } from "./api/useDevices";
+import { displayState, useDevicesFeed } from "./api/useDevices";
 import { NotificationProvider } from "./contexts/NotificationContext";
 import { PlaybackProvider } from "./contexts/PlaybackContext";
 import { loadCodes, saveCodes, type DeviceCodeEntry } from "./deviceCodes";
@@ -174,9 +174,9 @@ function AppContent({ role, onLogout }: AppContentProps) {
     return (feed.devices ?? []).map((item) => ({
       id: item.device_id,
       alias: item.alias ?? undefined,
-      online: item.runtime.state !== "offline",
+      online: displayState(item) !== "offline",
       paired: item.pair_status === "paired",
-      state: item.runtime.state,
+      state: displayState(item),
     }));
   }, [devices, feed.devices]);
   /** 可预览设备：已配对、在线且非故障 */

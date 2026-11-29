@@ -137,7 +137,7 @@ const DeviceDot = styled("i")<{ $tone: string }>(({ $tone }) => ({
   flexShrink: 0,
 }));
 
-/** 菜单行的状态标签：配对状态与运行状态各一枚 */
+/** 菜单行的运行状态标签 */
 const MenuState = styled("span")<{ $tone: string }>(({ $tone }) => ({
   flexShrink: 0,
   padding: "0 6px",
@@ -238,7 +238,7 @@ interface AppBarProps {
   onLogout: () => void;
   page: Page;
   onNavigate: (page: Page) => void;
-  /** 全部设备：顶栏同时展示配对状态与运行状态 */
+  /** 全部设备：顶栏只展示运行状态 */
   devices: AppBarDevice[];
   activeDeviceId: string | null;
   onSelectDevice: (id: string) => void;
@@ -254,10 +254,10 @@ export default function AppBar({
   onSelectDevice,
 }: AppBarProps) {
   const [deviceMenuEl, setDeviceMenuEl] = useState<null | HTMLElement>(null);
-  const pairedCount = devices.filter((d) => d.paired).length;
+  const onlineCount = devices.filter((d) => stateOf(d) !== "offline").length;
   const usableCount = devices.filter((d) => {
     const state = stateOf(d);
-    return d.paired && state !== "offline" && state !== "fault";
+    return state !== "offline" && state !== "fault";
   }).length;
 
   return (
@@ -305,7 +305,7 @@ export default function AppBar({
             type="button"
             aria-haspopup="menu"
             aria-expanded={Boolean(deviceMenuEl)}
-            aria-label={`双目采集 已配对 ${pairedCount} 台，共 ${devices.length} 台设备`}
+            aria-label={`双目采集 共 ${devices.length} 台设备，在线 ${onlineCount} 台`}
             onClick={(e) => setDeviceMenuEl(e.currentTarget)}
           >
             <StatusDot status={usableCount > 0 ? "connected" : "disconnected"} />
@@ -313,7 +313,7 @@ export default function AppBar({
               <span className="prefix">双目采集 · </span>
               {devices.length === 0
                 ? "未接入"
-                : `已配对（${pairedCount}/${devices.length}）`}
+                : `在线 ${onlineCount} / 共 ${devices.length} 台`}
             </span>
             <ChevronDownIcon style={{ fontSize: 11, opacity: 0.55 }} />
           </DataSourceDisplay>
@@ -356,6 +356,7 @@ export default function AppBar({
               devices.map((device) => {
                 const active = device.id === activeDeviceId;
                 const state = stateOf(device);
+                // 未配对设备不得观看（设计说明 7.9 验收 1）；此处只用运行状态呈现
                 const selectable =
                   device.paired && state !== "offline" && state !== "fault";
                 return (
@@ -388,9 +389,6 @@ export default function AppBar({
                     <DeviceDot $tone={STATE_TONE[state]} />
                     <span style={{ flexShrink: 0 }}>{device.id}</span>
                     {device.alias ? <DeviceAlias>{device.alias}</DeviceAlias> : null}
-                    <MenuState $tone={device.paired ? HUD.ok : HUD.textDim}>
-                      {device.paired ? "已配对" : "未配对"}
-                    </MenuState>
                     <MenuState $tone={STATE_TONE[state]}>{STATE_LABEL[state]}</MenuState>
                     {active ? (
                       <CurrentCheck>

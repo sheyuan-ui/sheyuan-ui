@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API, WS_TOPICS } from "../contracts/api";
-import type { DeviceStatus, DeviceRuntimeView } from "../contracts/types";
+import type {
+  DeviceRuntimeState,
+  DeviceStatus,
+  DeviceRuntimeView,
+  Session,
+} from "../contracts/types";
 import { API_BASE, request } from "./client";
 
 /** 服务端设备总览行（T02 文档 4.3），不改动契约原始字段。 */
@@ -29,6 +34,11 @@ export function fetchDeviceCodes(signal?: AbortSignal): Promise<DeviceCodeEntry[
   return request<DeviceCodeEntry[]>(API.deviceCodes, { signal });
 }
 
+/** 展示用运行状态：未配对设备不可查看/下发，统一按离线；已配对按服务端运行态。 */
+export function displayState(item: DeviceSummary): DeviceRuntimeState {
+  return item.pair_status === "paired" ? item.runtime.state : "offline";
+}
+
 /** 轮询间隔：服务端目前只在上/下线时推送，设备在线中切换任务态要靠轮询兜底。 */
 const POLL_MS = 10_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -36,6 +46,18 @@ const REFRESH_DEBOUNCE_MS = 300;
 
 export function fetchDevices(signal?: AbortSignal): Promise<DeviceSummary[]> {
   return request<DeviceSummary[]>(API.devices, { signal });
+}
+
+/** 单台设备的任务会话记录，按开始时间倒序 */
+export function fetchDeviceSessions(
+  deviceId: string,
+  limit = 20,
+  signal?: AbortSignal,
+): Promise<Session[]> {
+  return request<Session[]>(
+    `${API.deviceSessions(encodeURIComponent(deviceId))}?limit=${limit}`,
+    { signal },
+  );
 }
 
 export interface DevicesFeed {

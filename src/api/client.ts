@@ -30,6 +30,10 @@ export interface RequestOptions {
   method?: HttpMethod;
   /** 请求体，自动 JSON 序列化并带上 Content-Type */
   json?: unknown;
+  /** 原始二进制请求体（分块上传）；与 json 二选一 */
+  raw?: Blob | ArrayBuffer | Uint8Array;
+  /** 原始请求体的 Content-Type，缺省 application/octet-stream */
+  contentType?: string;
   /** 默认 true：有访问令牌就带 Authorization */
   auth?: boolean;
   /** 写接口默认自动生成；重试时沿用同一个 */
@@ -82,14 +86,16 @@ async function readBody(res: Response): Promise<unknown> {
   }
 }
 
-async function perform(
-  path: string,
+function buildRequest(
+  method: HttpMethod,
   options: RequestOptions,
-): Promise<{ res: Response; body: unknown }> {
-  const method = options.method ?? (options.json === undefined ? "GET" : "POST");
+): { headers: Record<string, string>; body: BodyInit | undefined } {
   const headers: Record<string, string> = { Accept: "application/json" };
 
   if (options.json !== undefined) headers["Content-Type"] = "application/json";
+  if (options.raw !== undefined) {
+    headers["Content-Type"] = options.contentType ?? "application/octet-stream";
+  }
 
   const token = getAccessToken();
   if (options.auth !== false && token !== null) {
@@ -100,19 +106,42 @@ async function perform(
     headers["Idempotency-Key"] = options.idempotencyKey ?? newIdempotencyKey();
   }
 
-  let res: Response;
+  const body: BodyInit | undefined =
+    options.raw !== undefined
+      ? (options.raw as BodyInit)
+      : options.json === undefined
+        ? undefined
+        : JSON.stringify(options.json);
+
+  return { headers, body };
+}
+
+async function sendRequest(
+  path: string,
+  method: HttpMethod,
+  options: RequestOptions,
+  signal: AbortSignal | undefined,
+): Promise<Response> {
+  const { headers, body } = buildRequest(method, options);
   try {
-    res = await fetch(`${API_BASE}${path}`, {
-      method,
-      headers,
-      body: options.json === undefined ? undefined : JSON.stringify(options.json),
-      signal: options.signal,
-    });
+    return await fetch(`${API_BASE}${path}`, { method, headers, body, signal });
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new ApiRequestError("NETWORK", undefined, { status: 0 });
   }
+}
 
+/** 没有显式方法时：带 JSON 或原始字节体都按写请求发，否则按 GET。 */
+function inferMethod(options: RequestOptions): HttpMethod {
+  return options.method ?? (options.json === undefined && options.raw === undefined ? "GET" : "POST");
+}
+
+async function perform(
+  path: string,
+  options: RequestOptions,
+): Promise<{ res: Response; body: unknown }> {
+  const method = inferMethod(options);
+  const res = await sendRequest(path, method, options, options.signal);
   return { res, body: await readBody(res) };
 }
 
@@ -165,12 +194,32 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   return run<T>(path, options, true);
 }
 
+/** 二进制下载（附件原文）；鉴权、401 刷新与错误解析和 request 一致 */
+export async function requestBlob(path: string, options: RequestOptions = {}): Promise<Blob> {
+  return runBlob(path, options, true);
+}
+
+async function runBlob(path: string, options: RequestOptions, allowRefresh: boolean): Promise<Blob> {
+  const method = options.method ?? "GET";
+  const prepared: RequestOptions = { ...options, method };
+  const res = await sendRequest(path, method, prepared, options.signal);
+  if (res.ok) return res.blob();
+
+  const error = toRequestError(await readBody(res), res.status);
+  if (res.status === 401 && prepared.auth !== false) {
+    if (allowRefresh && (await refreshSession())) return runBlob(path, prepared, false);
+    clearSession();
+    notifyUnauthorized();
+  }
+  throw error;
+}
+
 async function run<T>(
   path: string,
   options: RequestOptions,
   allowRefresh: boolean,
 ): Promise<T> {
-  const method = options.method ?? (options.json === undefined ? "GET" : "POST");
+  const method = inferMethod(options);
   const prepared: RequestOptions = { ...options, method };
   if (WRITE_METHODS.includes(method) && prepared.idempotencyKey === undefined) {
     // 401 后重试沿用同一个键，避免服务端把重试当成新写入

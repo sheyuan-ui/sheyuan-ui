@@ -23,13 +23,31 @@ const DEVICE_META: Record<string, { model: string; firmware: string }> = {
 const metaOf = (id: string) =>
   DEVICE_META[id] ?? { model: "SY-Helmet Edge", firmware: "--" };
 
-/** 现场网络：连接设备前切到头盔热点 */
-const NETWORKS = [
-  { name: "SY-FIELD-A", signal: "-52dBm", ip: "192.168.1.31", gateway: "192.168.1.1" },
-  { name: "AP 模式（头盔热点）", signal: "—", ip: "192.168.4.1", gateway: "192.168.4.1" },
-];
+interface NetInfo {
+  online: boolean;
+  kind: string;
+  effective: string;
+}
 
-const gatewayTail = (ip: string) => `.${ip.split(".").pop()}`;
+/** 浏览器能读到的真实网络信息：连接状态、网络类型、有效带宽档位 */
+const readNet = (): NetInfo => {
+  const conn = (navigator as Navigator & {
+    connection?: { type?: string; effectiveType?: string };
+  }).connection;
+  const kind =
+    conn?.type === "wifi"
+      ? "Wi-Fi"
+      : conn?.type === "cellular"
+        ? "蜂窝网络"
+        : conn?.type === "ethernet"
+          ? "有线网络"
+          : "";
+  return {
+    online: navigator.onLine,
+    kind,
+    effective: conn?.effectiveType ?? "",
+  };
+};
 
 const Page = styled("div")(({ theme }) => ({
   flex: 1,
@@ -258,14 +276,6 @@ const RowActions = styled("span")({
   flexShrink: 0,
 });
 
-/** 设备码：设备端返回、与 PAD 设备码库比对 */
-const RowCode = styled("span")({
-  fontFamily: MONO,
-  fontSize: 10,
-  letterSpacing: 0.3,
-  color: HUD.textDim,
-});
-
 const StateTag = styled("span")({
   display: "inline-flex",
   alignItems: "center",
@@ -450,7 +460,8 @@ export default function PairingPage({
   /** 扫描识别状态：目标设备、最近一次识别结果、无可用设备 */
   const [scanning, setScanning] = useState(false);
   const [scanTarget, setScanTarget] = useState<string | null>(null);
-  const [scanDone, setScanDone] = useState<{ id: string; code: string } | null>(null);
+  /** 最近一次配对成功的设备；设备码只在「设置」的设备码库展示 */
+  const [scanDone, setScanDone] = useState<string | null>(null);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const scanTimer = useRef<number | null>(null);
   const pairedIds = useMemo(
@@ -465,20 +476,56 @@ export default function PairingPage({
       firmware: status?.firmware_version ?? "--",
     };
   };
-  /** 演示模式显示设备码库里的码；真实模式显示管理服务为该设备登记的码 */
-  const codeFor = (id: string) =>
-    USE_MOCK
-      ? (codes.find((c) => c.id === id)?.code ?? "未登记")
-      : (summaryById.get(id)?.device_code ?? "未登记");
-  /** 现场网络：现场 Wi-Fi 与管理服务通信，头盔热点用于识别设备 */
-  const [networkIndex, setNetworkIndex] = useState(0);
-  const network = NETWORKS[networkIndex];
-  const alternate = NETWORKS[(networkIndex + 1) % NETWORKS.length];
-  const switchNetwork = () => {
-    const next = (networkIndex + 1) % NETWORKS.length;
-    setNetworkIndex(next);
-    notify(`已切换到 ${NETWORKS[next].name}`, "success");
-  };
+  /** 真实网络状态：连接/断开与网络类型；Wi-Fi 名称浏览器不提供 */
+  const [net, setNet] = useState<NetInfo>(readNet);
+  /** 管理服务可达性与浏览器联网分开探测（设计说明 7.2 四态中的前两态） */
+  const [hub, setHub] = useState<"checking" | "ok" | "fail">("checking");
+  useEffect(() => {
+    let alive = true;
+    const probe = async () => {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 3000);
+      try {
+        const res = await fetch(`${API_BASE}/healthz`, {
+          signal: ctrl.signal,
+          cache: "no-store",
+        });
+        const json = (res.headers.get("content-type") ?? "").includes(
+          "application/json",
+        );
+        if (alive) setHub(res.ok && json ? "ok" : "fail");
+      } catch {
+        if (alive) setHub("fail");
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+    void probe();
+    const interval = window.setInterval(probe, 20000);
+    window.addEventListener("online", probe);
+    return () => {
+      alive = false;
+      window.clearInterval(interval);
+      window.removeEventListener("online", probe);
+    };
+  }, []);
+  useEffect(() => {
+    const sync = () => setNet(readNet());
+    window.addEventListener("online", sync);
+    window.addEventListener("offline", sync);
+    const conn = (navigator as Navigator & {
+      connection?: {
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      };
+    }).connection;
+    conn?.addEventListener?.("change", sync);
+    return () => {
+      window.removeEventListener("online", sync);
+      window.removeEventListener("offline", sync);
+      conn?.removeEventListener?.("change", sync);
+    };
+  }, []);
 
   useEffect(
     () => () => {
@@ -500,7 +547,7 @@ export default function PairingPage({
       }
       await request(API.pair, { json: { device_code: code, device_id: deviceId } });
       onPaired(deviceId);
-      setScanDone({ id: deviceId, code });
+      setScanDone(deviceId);
       setScanNotice(null);
       notify(`${deviceId} 设备码校验通过，已配对`, "success");
       void feed.reload();
@@ -550,13 +597,13 @@ export default function PairingPage({
       onPaired(target.id);
       setScanning(false);
       setScanTarget(null);
-      setScanDone({ id: target.id, code });
+      setScanDone(target.id);
       notify(`${target.id} 设备码校验通过，已配对`, "success");
     }, 900);
   };
 
   const unpair = (deviceId: string) => {
-    if (scanDone?.id === deviceId) setScanDone(null);
+    if (scanDone === deviceId) setScanDone(null);
     onUnpaired(deviceId);
     notify(`${deviceId} 已取消配对`, "info");
   };
@@ -616,7 +663,6 @@ export default function PairingPage({
                 />
                 <RowName>
                   <b>{device.id}</b>
-                  <RowCode>{codeFor(device.id)}</RowCode>
                 </RowName>
                 <RowActions>
                   {connected ? (
@@ -657,32 +703,29 @@ export default function PairingPage({
             <PanelHead>管理服务</PanelHead>
             <PanelBody>
               <div>
-                <FieldLabel>现场网络</FieldLabel>
+                <FieldLabel>网络连接</FieldLabel>
                 <NetRow>
-                  <b>
-                    {network.signal === "—"
-                      ? network.name
-                      : `${network.name}（${network.signal}）`}
-                  </b>
+                  <b>{net.online ? "已连接" : "已断开"}</b>
                   <NetMeta>
-                    {network.ip} · 网关 {gatewayTail(network.gateway)}
+                    {net.kind
+                      ? `${net.kind}${net.effective ? ` · ${net.effective}` : ""}`
+                      : "浏览器未提供网络类型"}
                   </NetMeta>
-                  <Btn
-                    type="button"
-                    style={{ marginLeft: "auto", height: 28, padding: "0 10px" }}
-                    onClick={switchNetwork}
-                  >
-                    切换网络
-                  </Btn>
                 </NetRow>
                 <FieldHint>
-                  连接设备前切到「AP 模式（头盔热点）」，PAD 才能识别设备热点；备用 {alternate.name}
+                  浏览器无法读取 Wi-Fi 名称；配对前请在系统设置手动切到头盔热点（AP 模式）。
                 </FieldHint>
               </div>
 
               <AddrRow>
                 <span>服务地址</span>
                 <b>{serviceHost}</b>
+              </AddrRow>
+              <AddrRow>
+                <span>管理服务</span>
+                <b>
+                  {hub === "checking" ? "检测中…" : hub === "ok" ? "可达" : "不可达"}
+                </b>
               </AddrRow>
               <MetaLine>
                 {USE_MOCK
@@ -705,7 +748,7 @@ export default function PairingPage({
               {scanDone && !scanning && (
                 <NoticeBox $tone="ok">
                   <b>配对成功</b>
-                  {scanDone.id} 返回设备码 {scanDone.code}，
+                  {scanDone} 设备码校验通过，
                   {USE_MOCK
                     ? "已在设备码库中匹配并完成配对。"
                     : "已在管理服务的设备码库中匹配并完成配对。"}
@@ -730,7 +773,6 @@ export default function PairingPage({
                         <ResultMeta>
                           {metaFor(id).model} · {metaFor(id).firmware}
                         </ResultMeta>
-                        <ResultMeta>{codeFor(id)}</ResultMeta>
                         <ResultTag>已配对</ResultTag>
                       </ResultRow>
                     ))}

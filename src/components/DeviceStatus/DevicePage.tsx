@@ -5,8 +5,21 @@ import { HUD } from "../../theme/theme";
 import { useNotification } from "../../contexts/NotificationContext";
 import AsyncState from "../AsyncState/AsyncState";
 import { API_BASE, USE_MOCK } from "../../api/client";
-import { useDevicesFeed, type DeviceSummary } from "../../api/useDevices";
-import type { DeviceStateReason, DeviceTaskState } from "../../contracts/types";
+import {
+  displayState,
+  fetchDeviceSessions,
+  useDevicesFeed,
+  type DeviceSummary,
+} from "../../api/useDevices";
+import { fetchEvents } from "../../api/events";
+import { useRequest } from "../../api/useRequest";
+import type {
+  DeviceStateReason,
+  DeviceTaskState,
+  Event,
+  ReviewConclusion,
+  Session,
+} from "../../contracts/types";
 
 type Phase = "running" | "online" | "offline" | "fault";
 type Tone = "ok" | "gold" | "cyan" | "danger" | "dim";
@@ -52,7 +65,7 @@ interface TaskRecord {
   operator: string;
   start: string;
   events: number;
-  score: number;
+  score: number | null;
 }
 
 interface ManagedDevice {
@@ -449,38 +462,39 @@ const formatAgo = (iso: string | null): string => {
 
 /** 服务端 DeviceSummary → 页面视图模型；未接的字段保持空值，不拿演示数据顶替。 */
 const fromSummary = (summary: DeviceSummary): ManagedDevice => {
-  const { status, runtime } = summary;
-  const stale = runtime.state === "offline" || runtime.state === "fault";
+  const { status } = summary;
+  const phase = displayState(summary);
+  const stale = phase === "offline" || phase === "fault";
   return {
     id: summary.device_id,
     alias: summary.alias ?? "未设置位置",
     paired: summary.pair_status === "paired",
-    phase: runtime.state,
+    phase,
     battery: status?.battery_pct ?? null,
     rssi: status?.wifi.rssi_dbm ?? null,
-    heartbeatAgo: formatAgo(runtime.last_seen),
+    heartbeatAgo: formatAgo(summary.runtime.last_seen),
     heartbeatAt:
-      runtime.state === "offline"
-        ? formatClock(runtime.offline_since ?? runtime.last_seen)
+      phase === "offline"
+        ? formatClock(summary.runtime.offline_since ?? summary.runtime.last_seen)
         : "",
     task:
-      runtime.state === "offline"
+      phase === "offline"
         ? "已离线"
-        : runtime.state === "fault"
+        : phase === "fault"
           ? "故障停机"
           : status === null
             ? "空闲"
             : TASK_STATE_LABEL[status.task_state],
     score: null,
     reviewPending: 0,
-    videoAt: stale ? formatClock(status?.last_seen ?? runtime.last_seen) : "--",
+    videoAt: stale ? formatClock(status?.last_seen ?? summary.runtime.last_seen) : "--",
     pendingFiles: 0,
     pendingSize: "0",
     recentEvents: [],
     sessions: [],
     fault:
-      runtime.state === "fault"
-        ? (FAULT_TEXT[runtime.reason] ?? "设备异常")
+      phase === "fault"
+        ? (FAULT_TEXT[summary.runtime.reason] ?? "设备异常")
         : undefined,
     hubReachable: status?.hub_reachable ?? null,
     cloudReachable: status?.cloud_reachable ?? null,
@@ -489,6 +503,53 @@ const fromSummary = (summary: DeviceSummary): ManagedDevice => {
 };
 
 /* ---------- 页面骨架 ---------- */
+
+const REVIEW_TONE: Record<ReviewConclusion, Tone> = {
+  pending: "gold",
+  confirmed: "ok",
+  rejected: "danger",
+  supplemented: "dim",
+};
+
+const REVIEW_LABEL: Record<ReviewConclusion, string> = {
+  pending: "待复核",
+  confirmed: "有效",
+  rejected: "无效",
+  supplemented: "无法判定",
+};
+
+/** 会话开始时间 → 任务名称时间戳与展示用开始时间（今天用「今日」） */
+const stampOf = (iso: string): { stamp: string; start: string } => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { stamp: "--------", start: "--" };
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return {
+    stamp: `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}`,
+    start: sameDay ? `今日 ${hm}` : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`,
+  };
+};
+
+/** 服务端会话 → 最近任务记录行；评分与有效事件数取自会话自身，不推算 */
+const sessionRecords = (sessions: Session[]): TaskRecord[] =>
+  sessions.slice(0, 3).map((item) => {
+    const at = stampOf(item.started_at);
+    return {
+      name: `${at.stamp}-${item.device_id.split("-").pop() ?? item.device_id}`,
+      operator: item.operator_id,
+      start: at.start,
+      events: item.score.valid_event_count,
+      score: item.score.value,
+    };
+  });
+
+const recentEventRows = (events: Event[]): RecentEvent[] =>
+  events.slice(0, 5).map((event) => ({
+    at: formatClock(event.time.utc),
+    action: event.action,
+    result: REVIEW_LABEL[event.review.conclusion],
+    tone: REVIEW_TONE[event.review.conclusion],
+  }));
 
 const Page = styled("div")(({ theme }) => ({
   flex: 1,
@@ -1379,6 +1440,26 @@ export default function DevicePage() {
 
   const selected = devices.find((d) => d.id === selectedId) ?? null;
 
+  /** 单台详情：任务记录、待复核数、最近事件都按设备回查服务端 */
+  const sessionsReq = useRequest(
+    (signal) =>
+      selectedId ? fetchDeviceSessions(selectedId, 20, signal) : Promise.resolve([]),
+    { enabled: !USE_MOCK && selectedId !== null, key: selectedId ?? "" },
+  );
+  const pendingReq = useRequest(
+    (signal) =>
+      fetchEvents(
+        { device_id: selectedId as string, review: "pending", page_size: 1 },
+        signal,
+      ),
+    { enabled: !USE_MOCK && selectedId !== null, key: `pending:${selectedId ?? ""}` },
+  );
+  const eventsReq = useRequest(
+    (signal) =>
+      fetchEvents({ device_id: selectedId as string, page_size: 5 }, signal),
+    { enabled: !USE_MOCK && selectedId !== null, key: `events:${selectedId ?? ""}` },
+  );
+
   const handleRefresh = () => {
     if (busy) return;
     if (!USE_MOCK) {
@@ -1403,6 +1484,13 @@ export default function DevicePage() {
   if (selected) {
     const canPreview = selected.phase === "running";
     const stale = selected.phase === "offline";
+    const sessionRows = USE_MOCK ? selected.sessions : sessionRecords(sessionsReq.data ?? []);
+    const eventRows = USE_MOCK ? selected.recentEvents : recentEventRows(eventsReq.data?.items ?? []);
+    const pendingText = USE_MOCK
+      ? `${selected.reviewPending} 条`
+      : pendingReq.data
+        ? `${pendingReq.data.total} 条`
+        : "--";
 
     return (
       <Page ref={pageRef}>
@@ -1435,11 +1523,11 @@ export default function DevicePage() {
             </StripCell>
             <StripCell>
               <span className="label">待上传</span>
-              <b>{selected.pendingFiles} 个</b>
+              <b>{USE_MOCK ? `${selected.pendingFiles} 个` : "--"}</b>
             </StripCell>
             <StripCell>
               <span className="label">待复核</span>
-              <b>{selected.reviewPending} 条</b>
+              <b>{pendingText}</b>
             </StripCell>
           </StatusStrip>
 
@@ -1532,31 +1620,39 @@ export default function DevicePage() {
                 <h3>最近任务记录</h3>
                 <span>最近 3 次任务</span>
               </InfoHead>
-              {selected.sessions.length > 0 ? (
+              {sessionRows.length > 0 ? (
                 <SessionTable>
                   <thead>
                     <tr>
                       <th>任务名称</th>
                       <th>负责人</th>
                       <th>开始</th>
-                      <th>事件</th>
+                      <th>有效事件</th>
                       <th>评分</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {selected.sessions.slice(0, 3).map((s) => (
+                    {sessionRows.slice(0, 3).map((s) => (
                       <tr key={s.name}>
                         <td className="mono">{s.name}</td>
                         <td>{s.operator}</td>
                         <td>{s.start}</td>
                         <td className="num">{s.events}</td>
-                        <td className="num">{s.score}</td>
+                        <td className="num">{s.score ?? "--"}</td>
                       </tr>
                     ))}
                   </tbody>
                 </SessionTable>
               ) : (
-                <SessionEmpty>暂无任务记录</SessionEmpty>
+                <SessionEmpty>
+                  {USE_MOCK
+                    ? "暂无任务记录"
+                    : sessionsReq.loading
+                      ? "正在载入任务记录"
+                      : sessionsReq.error
+                        ? "任务记录载入失败"
+                        : "暂无任务记录"}
+                </SessionEmpty>
               )}
             </Panel>
 
@@ -1622,9 +1718,9 @@ export default function DevicePage() {
                 <PanelBottom>
                   <EventsBlock>
                     <EventsHead>最近事件</EventsHead>
-                    {selected.recentEvents.length > 0 ? (
+                    {eventRows.length > 0 ? (
                       <EventList>
-                        {selected.recentEvents.map((e) => (
+                        {eventRows.map((e) => (
                           <EventRow key={`${e.at}-${e.action}`}>
                             <EventTime>{e.at}</EventTime>
                             <EventAction>{e.action}</EventAction>
@@ -1634,9 +1730,15 @@ export default function DevicePage() {
                       </EventList>
                     ) : (
                       <EventEmpty>
-                        {selected.phase === "running"
-                          ? "暂无事件记录"
-                          : "停机后无新增事件"}
+                        {USE_MOCK
+                          ? selected.phase === "running"
+                            ? "暂无事件记录"
+                            : "停机后无新增事件"
+                          : eventsReq.loading
+                            ? "正在载入事件"
+                            : eventsReq.error
+                              ? "事件载入失败"
+                              : "暂无事件记录"}
                       </EventEmpty>
                     )}
                   </EventsBlock>
