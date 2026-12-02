@@ -1,6 +1,6 @@
 import react from '@vitejs/plugin-react'
 import { fileURLToPath, URL } from 'node:url'
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -29,5 +29,9 @@ export default defineConfig({
         '**/dist/**',
       ],
     },
+  },
+  test: {
+    // server/ 下是 node:test 用例，不归 vitest 管，避免被误当成本地测试文件
+    include: ['src/**/*.test.{ts,tsx}'],
   },
 })
