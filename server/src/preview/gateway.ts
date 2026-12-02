@@ -44,6 +44,10 @@ export interface MediaGateway {
 export interface HttpWhepGatewayOptions {
   /** 转封装服务的 WHEP 基地址，例如 http://127.0.0.1:8889/helmet */
   baseUrl: string;
+  /** URL 模板（含 {device} 时优先），例如 http://127.0.0.1:1984/api/webrtc?src={device} */
+  templateUrl?: string;
+  /** 未用模板时拼在设备号后的后缀，MediaMTX 需要 /whep */
+  pathSuffix?: string;
   /** 协商超时，默认 5 秒 */
   timeoutMs?: number;
   /** 下发给浏览器的 ICE 服务器；局域网直连可为空数组 */
@@ -52,22 +56,32 @@ export interface HttpWhepGatewayOptions {
 
 /**
  * 标准 WHEP 客户端：POST offer（application/sdp），返回 answer。
- * 设备在网关上的路径按 device_id 约定，便于一路设备一路流。
+ * 设备在网关上的路径按 device_id 约定；也支持 URL 模板以适配 go2rtc（?src=）。
  */
 export class HttpWhepGateway implements MediaGateway {
   readonly kind = "whep";
   private readonly baseUrl: string;
+  private readonly templateUrl: string | null;
+  private readonly pathSuffix: string;
   private readonly timeoutMs: number;
   private readonly iceServers: IceServerConfig[];
 
   constructor(options: HttpWhepGatewayOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.templateUrl =
+      options.templateUrl?.trim() ||
+      (this.baseUrl.includes("{device}") ? this.baseUrl : null);
+    this.pathSuffix = options.pathSuffix ?? "";
     this.timeoutMs = options.timeoutMs ?? 5_000;
     this.iceServers = options.iceServers ?? [];
   }
 
   async createAnswer(input: CreateAnswerInput): Promise<GatewayAnswer> {
-    const url = `${this.baseUrl}/${encodeURIComponent(input.device_id)}`;
+    const device = encodeURIComponent(input.device_id);
+    const url =
+      this.templateUrl !== null
+        ? this.templateUrl.replace("{device}", device)
+        : `${this.baseUrl}/${device}${this.pathSuffix}`;
     let response: Response;
     try {
       response = await fetch(url, {
@@ -148,6 +162,7 @@ export function gatewayFromEnv(env: NodeJS.ProcessEnv = process.env): MediaGatew
   if (baseUrl === undefined || baseUrl.trim().length === 0) return new UnavailableGateway();
   return new HttpWhepGateway({
     baseUrl: baseUrl.trim(),
+    pathSuffix: env.HELMET_HUB_MEDIA_GATEWAY_PATH_SUFFIX ?? "",
     timeoutMs: Number(env.HELMET_HUB_MEDIA_GATEWAY_TIMEOUT_MS ?? 5_000),
     iceServers: parseIceServers(env.HELMET_HUB_ICE_SERVERS),
   });

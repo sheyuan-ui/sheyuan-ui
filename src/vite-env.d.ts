@@ -5,6 +5,10 @@ interface ImportMetaEnv {
   readonly VITE_API_BASE?: string;
   /** 浏览器侧 ICE 配置（JSON 数组）；局域网直连可留空 */
   readonly VITE_ICE_SERVERS?: string;
+  /** 传输方式：whep（桌面默认）/ mse（Android 默认）；留空按 UA 自动选择 */
+  readonly VITE_STREAM_TRANSPORT?: string;
+  /** MSE WebSocket 地址模板，支持 {deviceId}，如 ws://127.0.0.1:1984/api/ws?src={deviceId} */
+  readonly VITE_MSE_URL?: string;
   /** JPEG 回退快照地址模板，支持 {deviceId} 与 {eye}；留空表示不启用回退 */
   readonly VITE_SNAPSHOT_URL?: string;
 }

@@ -1,12 +1,12 @@
 /**
- * T11 实时画面：优先 WebRTC，协商失败时按 VITE_SNAPSHOT_URL 走 JPEG 回退。
+ * T11 实时画面：桌面走 WHEP（WebRTC），Android 走 MSE（go2rtc），失败时按 VITE_SNAPSHOT_URL 走 JPEG 回退。
  * 断流立即出遮罩并显示最后帧时间；恢复收到新帧后自动撤掉遮罩。
  * 从未连接成功且没有 JPEG 回退时，展示演示画面并明确标注，不冒充实时。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
-import { useWhepPlayer } from "../../player/useWhepPlayer";
+import { useLiveStream } from "../../player/useLiveStream";
 import { snapshotUrlFor } from "../../player/whep";
 
 interface LiveFeedProps {
@@ -126,7 +126,7 @@ export default function LiveFeed({
   onPictureDoubleClick,
 }: LiveFeedProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const { phase, stats, failure, retry } = useWhepPlayer(deviceId, true, videoRef);
+  const { phase, stats, failure, retry, transport } = useLiveStream(deviceId, true, videoRef);
   const snapshotUrl = useMemo(() => snapshotUrlFor(deviceId, eye), [deviceId, eye]);
   const [jpegTick, setJpegTick] = useState(0);
   const [jpegBroken, setJpegBroken] = useState(false);
@@ -206,7 +206,11 @@ export default function LiveFeed({
         </Mask>
       ) : null}
 
-      {phase === "live" ? <Stats>{formatStats(stats)}</Stats> : null}
+      {phase === "live" ? (
+        <Stats>
+          {transport === "mse" ? "MSE" : "WebRTC"} · {formatStats(stats)}
+        </Stats>
+      ) : null}
       {jpegSrc !== null ? <ModeTag>JPEG 回退 · 1fps</ModeTag> : null}
       {showDemo ? <ModeTag>演示画面 · 未接入实时流</ModeTag> : null}
     </Root>
