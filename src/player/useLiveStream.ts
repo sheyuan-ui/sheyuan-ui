@@ -31,6 +31,11 @@ interface LivePlayer {
 export function resolveStreamTransport(): StreamTransport {
   const configured = (import.meta.env.VITE_STREAM_TRANSPORT ?? "").trim().toLowerCase();
   if (configured === "whep" || configured === "mse") return configured;
+
+  // 本地一体化形态：服务端就跑在 Android 平板上，WebRTC 因 netlink 限制必然失败，
+  // 因此只要配了 MSE 地址就优先 MSE，桌面浏览器也一样。
+  if ((import.meta.env.VITE_MSE_URL ?? "").trim().length > 0) return "mse";
+
   // Android 上 WebRTC 的 ICE 常被 netlink 限制，默认改走 MSE
   return /Android/i.test(navigator.userAgent) ? "mse" : "whep";
 }
