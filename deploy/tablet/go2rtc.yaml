@@ -1,0 +1,16 @@
+# go2rtc 配置（Android 15 / Termux）
+# 关键：go2rtc 的 RTSP 必须换端口（默认 :8554 与 MediaMTX 冲突），WebRTC 关闭（netlink 限制）。
+api:
+  listen: ":1984"
+  allowOrigin: "*"
+
+rtsp:
+  listen: ":8555"
+
+# Android 15 上 WebRTC 必然失败，留空即不启动
+webrtc:
+  listen: ""
+
+streams:
+  # 留空 = 等待上游推流（start.sh 里 ffmpeg 推到 rtsp://127.0.0.1:8555/<device_id>）
+  edge-01:

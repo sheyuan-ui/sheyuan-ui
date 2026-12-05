@@ -1,0 +1,30 @@
+# MediaMTX 配置（Android 15 / Termux）
+# 播放走 HLS（ffmpeg 切片 → web-dist/hls），因此这里关闭 WebRTC：
+# Android 15 禁止普通应用读取 netlink 路由，pion 收集 ICE 候选必然失败。
+logLevel: info
+logDestinations: [stdout]
+
+rtsp: true
+rtspTransports: [udp, multicast, tcp]
+rtspAddress: :8554
+
+# 如需 WebRTC/WHEP，把下面改为 true，并把 webrtcLocalUDPAddress 改成平板当前 IP
+webrtc: false
+webrtcAddress: :8889
+webrtcEncryption: false
+webrtcLocalUDPAddress: 0.0.0.0:8189
+webrtcIPsFromInterfaces: false
+
+paths:
+  # 占位流：等 ffmpeg（或头盔）主动推 RTSP 到这个路径
+  # 路径名必须等于前端 device_id
+  edge-01:
+    source: publisher
+
+hls: true
+hlsAddress: :8888
+hlsEncryption: no
+hlsVariant: fmp4
+hlsSegmentDuration: 1s
+hlsSegmentCount: 7
+hlsAlwaysRemux: yes
