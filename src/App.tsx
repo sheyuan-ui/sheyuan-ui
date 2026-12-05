@@ -106,11 +106,12 @@ const EmptyHint = styled("span")({
 type Page = "main" | "config" | "pair" | "task" | "settings";
 
 /** 全局设备注册表：任务页与配对页共用，配对成功即标记为已连接 */
+// device_id 必须与 go2rtc 流名一致，否则 MSE 找不到 src
 const INITIAL_DEVICES: DeviceOption[] = [
-  { id: "头盔-01", alias: "1号抓鸡位", online: true, paired: true },
-  { id: "头盔-02", alias: "2号抓鸡位", online: true, paired: true },
-  { id: "头盔-03", alias: "3号抓鸡位", online: false, paired: false },
-  { id: "头盔-04", alias: "4号抓鸡位", online: true, paired: false },
+  { id: "edge-01", alias: "1号抓鸡位", online: true, paired: true },
+  { id: "edge-02", alias: "2号抓鸡位", online: true, paired: false },
+  { id: "edge-03", alias: "3号抓鸡位", online: false, paired: false },
+  { id: "edge-04", alias: "4号抓鸡位", online: true, paired: false },
 ];
 
 /** 已连接设备属于业务状态，刷新后仍需保留 */
@@ -160,9 +161,9 @@ function AppContent({ role, onLogout }: AppContentProps) {
   const [devices, setDevices] = useState<DeviceOption[]>(loadDevices);
   /** 设备码库由管理员在设置页维护，配对页只认库内设备码 */
   const [codes, setCodes] = useState<DeviceCodeEntry[]>(loadCodes);
-  /** 在线且已配对的设备 */
+  /** 有记录即展示：本地一体化部署时 demo 设备也是 offline+unpaired，但播放不依赖设备在线状态 */
   const connectedDevices = useMemo(
-    () => devices.filter((d) => d.online && d.paired),
+    () => devices,
     [devices],
   );
 

@@ -11,6 +11,8 @@ interface ImportMetaEnv {
   readonly VITE_MSE_URL?: string;
   /** JPEG 回退快照地址模板，支持 {deviceId} 与 {eye}；留空表示不启用回退 */
   readonly VITE_SNAPSHOT_URL?: string;
+  /** HLS m3u8 地址模板，支持 {deviceId}，如 http://127.0.0.1:8888/{deviceId}/index.m3u8；有就优先用（零依赖） */
+  readonly VITE_HLS_URL?: string;
 }
 
 interface ImportMeta {

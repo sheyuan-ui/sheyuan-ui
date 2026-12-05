@@ -82,7 +82,8 @@ export class MsePlayer {
   }
 
   async start(): Promise<void> {
-    if (this.stopped) return;
+    console.log("[MSE] start() url=", this.url);
+    if (this.stopped) { console.log("[MSE] already stopped"); return; }
     if (typeof MediaSource === "undefined") {
       this.fail(new Error("当前浏览器不支持 MediaSource（MSE）"));
       return;
@@ -92,7 +93,12 @@ export class MsePlayer {
     this.mediaSource = mediaSource;
     this.objectUrl = URL.createObjectURL(mediaSource);
     this.video.src = this.objectUrl;
-    mediaSource.addEventListener("sourceopen", () => this.connect(), { once: true });
+    mediaSource.addEventListener("sourceopen", () => {
+      console.log("[MSE] sourceopen → connect()");
+      this.connect();
+    }, { once: true });
+    mediaSource.addEventListener("sourceended", () => console.log("[MSE] sourceended"));
+    mediaSource.addEventListener("sourceclose", () => console.log("[MSE] sourceclose"));
   }
 
   async stop(): Promise<void> {
@@ -135,10 +141,12 @@ export class MsePlayer {
 
   private connect(): void {
     if (this.stopped) return;
+    console.log("[MSE] connect() ws.url=", this.url);
     let socket: WebSocket;
     try {
       socket = new WebSocket(this.url);
     } catch (error) {
+      console.error("[MSE] WebSocket 构造失败:", error);
       this.fail(error);
       return;
     }
@@ -146,12 +154,18 @@ export class MsePlayer {
     this.ws = socket;
 
     socket.addEventListener("open", () => {
-      socket.send(JSON.stringify({ type: "mse", value: supportedCodecs() }));
+      const codecs = supportedCodecs();
+      console.log("[MSE] ws.open → send mse handshake codecs=", codecs);
+      socket.send(JSON.stringify({ type: "mse", value: codecs }));
     });
     socket.addEventListener("message", (event) => this.handleMessage(event));
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (ev) => {
+      console.log(`[MSE] ws.close code=${ev.code} reason=${ev.reason}`);
       if (this.stopped) return;
       this.stall("MSE 连接已断开");
+    });
+    socket.addEventListener("error", (ev) => {
+      console.error("[MSE] ws.error", ev);
     });
   }
 
@@ -160,6 +174,7 @@ export class MsePlayer {
     this.lastDataAt = Date.now();
 
     if (typeof event.data === "string") {
+      console.log("[MSE] TEXT msg:", event.data.substring(0, 200));
       let message: TextMessage;
       try {
         message = JSON.parse(event.data) as TextMessage;
@@ -169,11 +184,13 @@ export class MsePlayer {
       if (message.type === "mse" && typeof message.value === "string") {
         this.initSourceBuffer(message.value);
       } else if (message.type === "error") {
+        console.error("[MSE] server error:", message.value);
         this.fail(new Error(message.value ?? "MSE 协商失败"));
       }
       return;
     }
     if (event.data instanceof ArrayBuffer) {
+      console.log(`[MSE] BIN chunk=${event.data.byteLength}B`);
       this.enqueue(new Uint8Array(event.data));
     }
   }
