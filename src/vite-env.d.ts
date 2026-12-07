@@ -13,6 +13,8 @@ interface ImportMetaEnv {
   readonly VITE_SNAPSHOT_URL?: string;
   /** HLS m3u8 地址模板，支持 {deviceId}，如 http://127.0.0.1:8888/{deviceId}/index.m3u8；有就优先用（零依赖） */
   readonly VITE_HLS_URL?: string;
+  /** YOLOv8 ONNX 模型地址，默认 /models/yolov8n.onnx */
+  readonly VITE_MODEL_URL?: string;
 }
 
 interface ImportMeta {
