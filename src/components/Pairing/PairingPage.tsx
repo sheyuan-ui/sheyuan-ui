@@ -3,14 +3,20 @@ import { styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
 import { useNotification } from "../../contexts/NotificationContext";
 import type { DeviceOption } from "../TaskInfo/NewTaskForm";
+import type { DeviceRuntimeState } from "../../contracts/types";
 import type { DeviceCodeEntry } from "../../deviceCodes";
-import { API } from "../../contracts/api";
-import { API_BASE, USE_MOCK, request } from "../../api/client";
-import { isApiRequestError } from "../../api/errors";
+import { API_BASE, USE_MOCK } from "../../api/client";
 import { useDevicesFeed } from "../../api/useDevices";
 import AsyncState from "../AsyncState/AsyncState";
 
 const MONO = '"Roboto Mono", "Consolas", monospace';
+
+const STATE_LABEL: Record<DeviceRuntimeState, string> = {
+  running: "运行中",
+  online: "在线",
+  offline: "离线",
+  fault: "故障",
+};
 
 /** 设备型号信息（联调前为演示数据） */
 const DEVICE_META: Record<string, { model: string; firmware: string }> = {
@@ -302,20 +308,6 @@ const UnpairBtn = styled("button")({
   "&:hover": { color: HUD.danger },
 });
 
-const ConnectedTag = styled("span")({
-  display: "inline-flex",
-  alignItems: "center",
-  height: 20,
-  padding: "0 8px",
-  borderRadius: 10,
-  border: `1px solid ${HUD.ok}40`,
-  backgroundColor: `${HUD.ok}0f`,
-  fontSize: 10,
-  letterSpacing: 0.3,
-  color: HUD.ok,
-  whiteSpace: "nowrap",
-});
-
 const ResultBody = styled("div")({
   display: "flex",
   flexDirection: "column",
@@ -396,10 +388,6 @@ const ResultMeta = styled("span")({
   whiteSpace: "nowrap",
 });
 
-const ResultTag = styled(ConnectedTag)({
-  marginLeft: "auto",
-});
-
 const ConnectingLine = styled("div")({
   fontSize: 11,
   letterSpacing: 0.3,
@@ -464,8 +452,9 @@ export default function PairingPage({
   const [scanDone, setScanDone] = useState<string | null>(null);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const scanTimer = useRef<number | null>(null);
-  const pairedIds = useMemo(
-    () => devices.filter((d) => d.paired).map((d) => d.id),
+  /** 配对即「已注册设备从离线到在线」，在线设备就是配对结果 */
+  const onlineDevices = useMemo(
+    () => devices.filter((d) => d.online),
     [devices],
   );
   const metaFor = (id: string) => {
@@ -534,52 +523,27 @@ export default function PairingPage({
     [],
   );
 
-  /** 真实配对：读回设备码，命中设备码库才提交配对 */
-  const connectReal = async (deviceId: string) => {
-    setScanning(true);
-    setScanTarget(deviceId);
-    try {
-      const code = summaryById.get(deviceId)?.device_code ?? null;
-      if (code === null) {
-        setScanNotice("识别到的设备码不在库中，请先在「设置」登记后再扫描");
-        notify("识别到的设备码不在库中，请先在「设置」登记", "error");
-        return;
-      }
-      await request(API.pair, { json: { device_code: code, device_id: deviceId } });
-      onPaired(deviceId);
-      setScanDone(deviceId);
-      setScanNotice(null);
-      notify(`${deviceId} 设备码校验通过，已配对`, "success");
-      void feed.reload();
-    } catch (error) {
-      const message = isApiRequestError(error) ? error.message : "请稍后重试";
-      setScanNotice(`配对失败：${message}`);
-      notify(`配对失败：${message}`, "error");
-    } finally {
-      setScanning(false);
-      setScanTarget(null);
+  /** 真实模式：配对在设备带码注册时已自动完成，页面只刷新并提示 */
+  const refreshReal = () => {
+    void feed.reload();
+    if (onlineDevices.length === 0) {
+      setScanDone(null);
+      setScanNotice(
+        "暂无在线设备：设备带设备码注册成功后会自动上线并完成配对；新设备请先由管理员在「设置」登记设备码",
+      );
+      notify("暂无在线设备，请确认设备已带码注册", "info");
+      return;
     }
+    setScanDone(null);
+    setScanNotice(null);
+    notify(`已刷新：在线 ${onlineDevices.length} 台（配对在注册时自动完成）`, "success");
   };
 
-  /** PAD 识别设备热点 → 读取设备返回的设备码 → 在设备码库中校验通过后连接 */
-  const scanAndConnect = () => {
-    if (scanning) return;
+  /** 演示模式：PAD 识别设备热点 → 读回设备码 → 在本地设备码库校验通过后连接 */
+  const scanDemo = () => {
     const candidates = devices.filter((d) => d.online && !d.paired);
     setScanDone(null);
     setScanNotice(null);
-
-    if (!USE_MOCK) {
-      const target =
-        candidates.find((d) => summaryById.get(d.id)?.device_code != null) ?? candidates[0];
-      if (!target) {
-        setScanNotice("未发现待配对的设备热点，请确认设备已上电且未配对");
-        notify("未发现待配对的设备（需在线且未配对）", "error");
-        return;
-      }
-      void connectReal(target.id);
-      return;
-    }
-
     const target = candidates.find((d) => codes.some((c) => c.id === d.id));
     const code = target ? (codes.find((c) => c.id === target.id)?.code ?? null) : null;
     if (!target || !code) {
@@ -602,6 +566,12 @@ export default function PairingPage({
     }, 900);
   };
 
+  const scanAndConnect = () => {
+    if (scanning) return;
+    if (USE_MOCK) scanDemo();
+    else refreshReal();
+  };
+
   const unpair = (deviceId: string) => {
     if (scanDone === deviceId) setScanDone(null);
     onUnpaired(deviceId);
@@ -617,7 +587,7 @@ export default function PairingPage({
             <p>
               {USE_MOCK
                 ? "PAD 识别设备热点并读回设备码，与设备码库比对通过后完成配对；新设备请先由管理员在「设置」登记。"
-                : "PAD 识别设备热点并读回设备码，设备码在管理服务的设备码库中才会配对；新设备请先由管理员在「设置」登记。"}
+                : "设备带设备码注册时自动完成配对：设备码在管理服务的设备码库中才允许上线；新设备请先由管理员在「设置」登记。"}
             </p>
           </div>
         </PageHead>
@@ -633,7 +603,7 @@ export default function PairingPage({
               disabled={scanning}
               style={{ height: 28, padding: "0 12px", marginLeft: 10 }}
             >
-              {scanning ? "识别中…" : "扫描热点并配对"}
+              {scanning ? "识别中…" : USE_MOCK ? "扫描热点并配对" : "刷新设备状态"}
             </Btn>
           </PanelHead>
           <AsyncState
@@ -645,50 +615,28 @@ export default function PairingPage({
             loadingText="正在读取设备列表"
           >
           {devices.map((device) => {
-            const connected = device.paired;
+            const state = device.state ?? (device.online ? "online" : "offline");
             const checking = scanning && scanTarget === device.id;
             return (
               <DeviceRow key={device.id} $off={!device.online}>
                 <Dot
-                  $on={device.online && device.paired && device.state !== "fault"}
-                  $tone={
-                    !device.online
-                      ? undefined
-                      : device.state === "fault"
-                        ? HUD.danger
-                        : !device.paired
-                          ? HUD.gold
-                          : undefined
-                  }
+                  $on={device.online && state !== "fault"}
+                  $tone={state === "fault" ? HUD.danger : undefined}
                 />
                 <RowName>
                   <b>{device.id}</b>
                 </RowName>
                 <RowActions>
-                  {connected ? (
+                  {checking ? (
+                    <StateTag>校验设备码…</StateTag>
+                  ) : (
                     <>
-                      <ConnectedTag>已配对</ConnectedTag>
-                      {!device.online ? (
-                        <StateTag>离线</StateTag>
-                      ) : device.state === "fault" ? (
-                        <StateTag>故障</StateTag>
-                      ) : null}
-                      {USE_MOCK && (
+                      <StateTag>{STATE_LABEL[state]}</StateTag>
+                      {USE_MOCK && device.paired && (
                         <UnpairBtn type="button" onClick={() => unpair(device.id)}>
                           取消配对
                         </UnpairBtn>
                       )}
-                    </>
-                  ) : checking ? (
-                    <StateTag>校验设备码…</StateTag>
-                  ) : (
-                    <>
-                      <StateTag>未配对</StateTag>
-                      {!device.online ? (
-                        <StateTag>离线</StateTag>
-                      ) : device.state === "fault" ? (
-                        <StateTag>故障</StateTag>
-                      ) : null}
                     </>
                   )}
                 </RowActions>
@@ -713,7 +661,9 @@ export default function PairingPage({
                   </NetMeta>
                 </NetRow>
                 <FieldHint>
-                  浏览器无法读取 Wi-Fi 名称；配对前请在系统设置手动切到头盔热点（AP 模式）。
+                  {USE_MOCK
+                    ? "浏览器无法读取 Wi-Fi 名称；配对前请在系统设置手动切到头盔热点（AP 模式）。"
+                    : "设备需能访问管理服务地址；注册时携带设备码，命中设备码库即自动配对上线。"}
                 </FieldHint>
               </div>
 
@@ -729,14 +679,14 @@ export default function PairingPage({
               </AddrRow>
               <MetaLine>
                 {USE_MOCK
-                  ? `设备码库 ${codes.length} 条 · 已配对 ${pairedIds.length} 台`
-                  : `设备码命中设备码库才配对 · 已配对 ${pairedIds.length} 台`}
+                  ? `设备码库 ${codes.length} 条 · 在线 ${onlineDevices.length} 台`
+                  : `设备码命中设备码库才允许上线 · 在线 ${onlineDevices.length} 台`}
               </MetaLine>
             </PanelBody>
           </Panel>
 
           <Panel>
-            <PanelHead>配对结果</PanelHead>
+            <PanelHead>{USE_MOCK ? "配对结果" : "在线设备"}</PanelHead>
             <ResultBody>
               {scanning && <ConnectingLine>正在识别热点并校验设备码…</ConnectingLine>}
               {scanNotice && !scanning && (
@@ -748,34 +698,46 @@ export default function PairingPage({
               {scanDone && !scanning && (
                 <NoticeBox $tone="ok">
                   <b>配对成功</b>
-                  {scanDone} 设备码校验通过，
-                  {USE_MOCK
-                    ? "已在设备码库中匹配并完成配对。"
-                    : "已在管理服务的设备码库中匹配并完成配对。"}
+                  {scanDone} 设备码校验通过，已在设备码库中匹配并完成配对。
                 </NoticeBox>
               )}
-              {pairedIds.length === 0 && !scanning && (
+              {onlineDevices.length === 0 && !scanning && !scanNotice && !scanDone && (
                 <ResultPlaceholder>
-                  尚无已配对设备
-                  <br />
-                  识别到已登记的设备热点后自动配对
+                  {USE_MOCK ? (
+                    <>
+                      当前无在线设备
+                      <br />
+                      已注册设备上报心跳后自动在线
+                    </>
+                  ) : (
+                    <>
+                      暂无在线设备
+                      <br />
+                      设备需先在「设置」登记设备码，再带码注册上线
+                    </>
+                  )}
                 </ResultPlaceholder>
               )}
-              {pairedIds.length > 0 && (
+              {onlineDevices.length > 0 && (
                 <>
                   <ResultHead>
-                    已配对 <b>{pairedIds.length}</b> 台
+                    已注册 <b>{devices.length}</b> 台 · 在线 <b>{onlineDevices.length}</b> 台
                   </ResultHead>
                   <ResultList>
-                    {pairedIds.map((id) => (
-                      <ResultRow key={id}>
-                        <b>{id}</b>
-                        <ResultMeta>
-                          {metaFor(id).model} · {metaFor(id).firmware}
-                        </ResultMeta>
-                        <ResultTag>已配对</ResultTag>
-                      </ResultRow>
-                    ))}
+                    {onlineDevices.map((device) => {
+                      const state = device.state ?? "online";
+                      return (
+                        <ResultRow key={device.id}>
+                          <b>{device.id}</b>
+                          <ResultMeta>
+                            {metaFor(device.id).model} · {metaFor(device.id).firmware}
+                          </ResultMeta>
+                          <StateTag style={{ marginLeft: "auto" }}>
+                            {STATE_LABEL[state]}
+                          </StateTag>
+                        </ResultRow>
+                      );
+                    })}
                   </ResultList>
                   <BtnRow>
                     <Btn type="button" $primary onClick={onCreateTask}>

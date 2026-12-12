@@ -54,6 +54,7 @@ export function fetchJobAttachments(jobId: string, signal?: AbortSignal): Promis
 export function dispatchStartJob(
   deviceId: string,
   expectedStateVersion: number,
+  expectedTaskStateVersion: number,
   jobId: string,
 ): Promise<Command> {
   return request<Command>(API.commands, {
@@ -61,6 +62,7 @@ export function dispatchStartJob(
       device_id: deviceId,
       action: "start_job",
       expected_state_version: expectedStateVersion,
+      expected_task_state_version: expectedTaskStateVersion,
       job_id: jobId,
     },
   });

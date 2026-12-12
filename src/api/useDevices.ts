@@ -15,8 +15,6 @@ export interface DeviceSummary {
   device_id: string;
   alias: string | null;
   pair_status: PairStatus;
-  /** 管理员设备码库中绑定到该设备的码；未登记为 null */
-  device_code: string | null;
   status: DeviceStatus | null;
   runtime: DeviceRuntimeView;
 }

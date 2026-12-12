@@ -21,6 +21,10 @@ import {
 
 const MONO = '"Roboto Mono", "Consolas", monospace';
 
+/** 设备码等同设备钥匙：默认只露首尾，管理员按需展开 */
+const maskCode = (code: string) =>
+  code.length <= 6 ? "••••••" : `${code.slice(0, 2)}••••${code.slice(-3)}`;
+
 type AccountRole = "admin" | "operator" | "viewer";
 type AccountStatus = "active" | "disabled";
 
@@ -360,6 +364,7 @@ export default function SettingsTab({
   const [codeError, setCodeError] = useState("");
   const [codeBusy, setCodeBusy] = useState(false);
   const [pendingCode, setPendingCode] = useState<PendingCode | null>(null);
+  const [revealedCodes, setRevealedCodes] = useState<Set<string>>(new Set());
   const [roleFilter, setRoleFilter] = useState("全部角色");
   const [actionFilter, setActionFilter] = useState("全部动作");
 
@@ -562,6 +567,15 @@ export default function SettingsTab({
     setCodeError("");
     notify(`已登记 ${result.id}（${value}），配对时将按此设备码校验`, "success");
   };
+
+  /** 设备码默认掩码，管理员按需展开 */
+  const toggleCode = (code: string) =>
+    setRevealedCodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(code)) next.delete(code);
+      else next.add(code);
+      return next;
+    });
 
   const confirmRemoveCode = async () => {
     if (!pendingCode) return;
@@ -802,7 +816,7 @@ export default function SettingsTab({
             <SmallInput
               value={newCode}
               maxLength={20}
-              placeholder="设备码，如 SH-01-4F2A"
+              placeholder="设备码，如 SYH-7K3M"
               aria-label="新增设备码"
               style={{
                 width: 220,
@@ -880,7 +894,7 @@ export default function SettingsTab({
               </TableWrap>
               {codes.length === 0 && <EmptyRow>设备码库为空，设备配对将无法通过校验</EmptyRow>}
               <HintText>
-                设备码由设备上电后随热点返回；登记后分配新设备号并出现在「设备配对」。移除会断开该设备的配对。
+                设备上电后把设备码上报给服务端；登记进库后，设备带码注册即自动配对上线。移除会断开该设备的配对。
               </HintText>
             </>
           ) : (
@@ -911,7 +925,26 @@ export default function SettingsTab({
                             <td>
                               {entry.device_id ?? <span className="dim">—</span>}
                             </td>
-                            <td className="mono">{entry.code}</td>
+                            <td className="mono">
+                              {revealedCodes.has(entry.code)
+                                ? entry.code
+                                : maskCode(entry.code)}
+                              <button
+                                type="button"
+                                onClick={() => toggleCode(entry.code)}
+                                style={{
+                                  marginLeft: 8,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: HUD.cyan,
+                                  fontSize: 10.5,
+                                  cursor: "pointer",
+                                  padding: 0,
+                                }}
+                              >
+                                {revealedCodes.has(entry.code) ? "隐藏" : "显示"}
+                              </button>
+                            </td>
                             <td>
                               <StatusTag $on={linked}>{linked ? "已配对" : "未配对"}</StatusTag>
                             </td>
@@ -939,7 +972,7 @@ export default function SettingsTab({
                 </TableWrap>
               </AsyncState>
               <HintText>
-                设备码是设备身份证，一台设备一个码；登记进库后，设备配对页扫到该码才会配对。移除设备码会断开其已绑定的设备。
+                设备码是设备身份证，一台一个，等同设备的钥匙：设备带码注册时校验，命中本库才允许上线并自动配对。设备码仅管理员可见；移除会断开该设备并立即失效。
               </HintText>
             </>
           )}

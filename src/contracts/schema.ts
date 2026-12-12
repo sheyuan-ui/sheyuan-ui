@@ -20,9 +20,11 @@ export const deviceStatusSchema = {
     "hub_reachable",
     "cloud_reachable",
     "task_state",
+    "faults",
     "storage_free_bytes",
     "last_seen",
     "state_version",
+    "task_state_version",
   ],
   properties: {
     device_id: { type: "string", minLength: 1 },
@@ -45,9 +47,12 @@ export const deviceStatusSchema = {
     task_state: {
       enum: ["idle", "starting", "recording", "paused", "stopping", "error"],
     },
+    /** 故障码保留开放字符串；[] 无故障，null 未上报；阻断/非阻断映射由页面维护 */
+    faults: { type: ["array", "null"], items: { type: "string", minLength: 1 } },
     storage_free_bytes: { type: "integer", minimum: 0 },
     last_seen: { type: "string", format: "date-time" },
     state_version: { type: "integer", minimum: 0 },
+    task_state_version: { type: "integer", minimum: 0 },
   },
 } as const;
 
@@ -226,6 +231,7 @@ export const commandSchema = {
     "session_id",
     "job_id",
     "expected_state_version",
+    "expected_task_state_version",
     "action",
     "issued_at",
     "expires_at",
@@ -237,8 +243,10 @@ export const commandSchema = {
     session_id: { type: ["string", "null"] },
     /** 指令所属任务；snapshot/sync_time/reboot 为 null */
     job_id: { type: ["string", "null"] },
-    /** 乐观锁：与设备状态版本不一致返回 409 */
+    /** 全量状态版本，仅作诊断记录 */
     expected_state_version: { type: "integer", minimum: 0 },
+    /** 任务状态版本；与设备当前任务态不一致返回 409 */
+    expected_task_state_version: { type: ["integer", "null"], minimum: 0 },
     action: {
       enum: [
         "start_job",

@@ -92,6 +92,7 @@ interface ManagedDevice {
   sessions: TaskRecord[];
   fault?: string;
   /** 以下字段来自服务端快照，仅真实数据源提供；演示设备由 HARDWARE 表兜底 */
+  faults?: string[] | null;
   hubReachable?: boolean | null;
   cloudReachable?: boolean | null;
   storageFreeBytes?: number | null;
@@ -320,6 +321,7 @@ interface SignalGroup {
   key: string;
   label: string;
   items: SignalItem[];
+  advanced?: boolean;
 }
 
 const readingNum = (text: string) => {
@@ -340,6 +342,7 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     {
       key: "board",
       label: "计算板",
+      advanced: true,
       items: [
         { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
         { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
@@ -349,6 +352,7 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     {
       key: "camera",
       label: "相机",
+      advanced: true,
       items: [
         { label: "末帧年龄", value: h.frameAge },
         { label: "帧率", value: h.fps, tone: h.fps === "0 fps" ? "danger" : undefined },
@@ -367,6 +371,7 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     {
       key: "stream",
       label: "预览推流",
+      advanced: true,
       items: [
         { label: "端到端延迟", value: h.latency },
         { label: "首帧时间", value: h.firstFrame },
@@ -386,6 +391,7 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     {
       key: "power",
       label: "电源通路",
+      advanced: true,
       items: [
         {
           label: "上次是否正常关闭",
@@ -441,6 +447,35 @@ const FAULT_TEXT: Partial<Record<DeviceStateReason, string>> = {
   hub_unreachable: "管理服务不可达",
 };
 
+const FAULT_LABEL: Record<string, string> = {
+  camera_lost: "相机断开",
+  storage_fail: "存储故障",
+  over_temp: "设备过热",
+  wifi_lost: "网络断开",
+  battery_low: "电量过低",
+  storage_low: "存储空间不足",
+  self_test_failed: "自检失败",
+  headset_disconnected: "头盔未连接",
+};
+
+const BLOCKING_FAULTS = new Set(["camera_lost", "storage_fail", "over_temp"]);
+
+const faultLabel = (code: string): string =>
+  FAULT_LABEL[code] ?? `未识别故障（${code}）`;
+
+const hasBlockingFault = (faults?: string[] | null): boolean =>
+  faults?.some((code) => BLOCKING_FAULTS.has(code)) ?? false;
+
+/** 阻断/非阻断分组展示；未知码归入非阻断并保留原码，避免被吞掉。 */
+const formatFaults = (faults: string[]): string => {
+  const blocking = faults.filter((code) => BLOCKING_FAULTS.has(code));
+  const other = faults.filter((code) => !BLOCKING_FAULTS.has(code));
+  const parts: string[] = [];
+  if (blocking.length > 0) parts.push(`阻断：${blocking.map(faultLabel).join("、")}`);
+  if (other.length > 0) parts.push(`非阻断：${other.map(faultLabel).join("、")}`);
+  return parts.join("；");
+};
+
 const formatClock = (iso: string | null): string => {
   if (iso === null) return "--";
   const d = new Date(iso);
@@ -465,6 +500,7 @@ const fromSummary = (summary: DeviceSummary): ManagedDevice => {
   const { status } = summary;
   const phase = displayState(summary);
   const stale = phase === "offline" || phase === "fault";
+  const faults = status?.faults ?? null;
   return {
     id: summary.device_id,
     alias: summary.alias ?? "未设置位置",
@@ -494,8 +530,13 @@ const fromSummary = (summary: DeviceSummary): ManagedDevice => {
     sessions: [],
     fault:
       phase === "fault"
-        ? (FAULT_TEXT[summary.runtime.reason] ?? "设备异常")
+        ? (faults === null
+            ? `${FAULT_TEXT[summary.runtime.reason] ?? "设备异常"}（未提供故障明细）`
+            : faults.length > 0
+              ? formatFaults(faults)
+              : (FAULT_TEXT[summary.runtime.reason] ?? "设备异常"))
         : undefined,
+    faults,
     hubReachable: status?.hub_reachable ?? null,
     cloudReachable: status?.cloud_reachable ?? null,
     storageFreeBytes: status?.storage_free_bytes ?? null,
@@ -1319,6 +1360,14 @@ const SignalHead = styled("button")({
   },
 });
 
+const SignalSubHead = styled("div")({
+  padding: "7px 0 2px",
+  fontSize: 10.5,
+  fontWeight: 500,
+  letterSpacing: 0.4,
+  color: HUD.textDim,
+});
+
 const SignalTri = styled("span")<{ $open: boolean }>(({ $open }) => ({
   width: 0,
   height: 0,
@@ -1413,12 +1462,15 @@ export default function DevicePage() {
   const busy = USE_MOCK ? refreshing : feed.refreshing;
   /** 单路详情信号类别的展开状态；默认全部收起 */
   const [openSignals, setOpenSignals] = useState<Record<string, boolean>>({});
+  /** 计算板/相机/预览推流/电源通路默认收起，避免主状态被诊断项淹没 */
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const refreshTimer = useRef<number | null>(null);
   const pageRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     pageRef.current?.scrollTo({ top: 0 });
     setOpenSignals({});
+    setAdvancedOpen(false);
   }, [selectedId]);
 
   useEffect(
@@ -1491,6 +1543,45 @@ export default function DevicePage() {
       : pendingReq.data
         ? `${pendingReq.data.total} 条`
         : "--";
+
+    const signalGroups = signalGroupsFor(selected);
+    const mainSignalGroups = signalGroups.filter((group) => !group.advanced);
+    const advancedSignalGroups = signalGroups.filter((group) => group.advanced);
+
+    const renderSignalRows = (group: SignalGroup) => (
+      <SignalList>
+        {group.items.map((item) => (
+          <SignalRow key={item.label}>
+            <span>{item.label}</span>
+            <b style={item.tone ? { color: TONE_COLOR[item.tone] } : undefined}>
+              {item.value}
+            </b>
+          </SignalRow>
+        ))}
+      </SignalList>
+    );
+
+    const renderSignalGroup = (group: SignalGroup) => {
+      const open = Boolean(openSignals[group.key]);
+      return (
+        <SignalGroup key={group.key}>
+          <SignalHead
+            type="button"
+            aria-expanded={open}
+            onClick={() =>
+              setOpenSignals((prev) => ({
+                ...prev,
+                [group.key]: !prev[group.key],
+              }))
+            }
+          >
+            <span>{group.label}</span>
+            <SignalTri $open={open} />
+          </SignalHead>
+          {open && renderSignalRows(group)}
+        </SignalGroup>
+      );
+    };
 
     return (
       <Page ref={pageRef}>
@@ -1677,42 +1768,29 @@ export default function DevicePage() {
                 </InfoGrid>
 
                 <SignalGroups>
-                  {signalGroupsFor(selected).map((group) => {
-                    const open = Boolean(openSignals[group.key]);
-                    return (
-                      <SignalGroup key={group.key}>
-                        <SignalHead
-                          type="button"
-                          aria-expanded={open}
-                          onClick={() =>
-                            setOpenSignals((prev) => ({
-                              ...prev,
-                              [group.key]: !prev[group.key],
-                            }))
-                          }
-                        >
-                          <span>{group.label}</span>
-                          <SignalTri $open={open} />
-                        </SignalHead>
-                        {open && (
-                          <SignalList>
-                            {group.items.map((item) => (
-                              <SignalRow key={item.label}>
-                                <span>{item.label}</span>
-                                <b
-                                  style={
-                                    item.tone ? { color: TONE_COLOR[item.tone] } : undefined
-                                  }
-                                >
-                                  {item.value}
-                                </b>
-                              </SignalRow>
-                            ))}
-                          </SignalList>
-                        )}
-                      </SignalGroup>
-                    );
-                  })}
+                  {mainSignalGroups.map(renderSignalGroup)}
+                  {advancedSignalGroups.length > 0 && (
+                    <SignalGroup>
+                      <SignalHead
+                        type="button"
+                        aria-expanded={advancedOpen}
+                        onClick={() => setAdvancedOpen((prev) => !prev)}
+                      >
+                        <span>更多信号</span>
+                        <SignalTri $open={advancedOpen} />
+                      </SignalHead>
+                      {advancedOpen && (
+                        <div>
+                          {advancedSignalGroups.map((group) => (
+                            <div key={group.key}>
+                              <SignalSubHead>{group.label}</SignalSubHead>
+                              {renderSignalRows(group)}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </SignalGroup>
+                  )}
                 </SignalGroups>
 
                 <PanelBottom>
@@ -1747,6 +1825,12 @@ export default function DevicePage() {
                     <Notice $tone="gold">
                       <b>非实时</b>
                       设备已离线，画面与数值为最后一次上报。
+                    </Notice>
+                  )}
+                  {selected.phase !== "fault" && (selected.faults?.length ?? 0) > 0 && (
+                    <Notice $tone={hasBlockingFault(selected.faults) ? "danger" : "gold"}>
+                      <b>{hasBlockingFault(selected.faults) ? "阻断故障" : "设备告警"}</b>
+                      {formatFaults(selected.faults ?? [])}；任务是否继续以设备上报的任务状态为准。
                     </Notice>
                   )}
                   {selected.phase === "fault" && (
@@ -1908,6 +1992,17 @@ export default function DevicePage() {
                               ? "空闲"
                               : "暂无任务"}
                         </span>
+                        {(d.faults?.length ?? 0) > 0 && (
+                          <span
+                            style={{
+                              color: hasBlockingFault(d.faults)
+                                ? TONE_COLOR.danger
+                                : TONE_COLOR.gold,
+                            }}
+                          >
+                            {formatFaults(d.faults ?? [])}
+                          </span>
+                        )}
                         <span>{pendingText}</span>
                       </>
                     )}

@@ -3059,7 +3059,12 @@ export default function TaskInfoPage({
       });
       const results = await Promise.allSettled(
         picked.map((item) =>
-          dispatchStartJob(item.device_id, item.status?.state_version ?? 0, job.job_id),
+          dispatchStartJob(
+            item.device_id,
+            item.status?.state_version ?? 0,
+            item.status?.task_state_version ?? 0,
+            job.job_id,
+          ),
         ),
       );
       const failed = results.filter((result) => result.status === "rejected");

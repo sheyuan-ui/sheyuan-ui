@@ -41,11 +41,20 @@ export interface DeviceStatus {
   hub_reachable: boolean;
   cloud_reachable: boolean;
   task_state: DeviceTaskState;
+  /**
+   * 当前故障快照（去重、顺序无关）：
+   * 阻断 camera_lost / storage_fail / over_temp；
+   * 非阻断 wifi_lost / battery_low。
+   * 未知码原样保留；[] = 明确无故障，null = 设备未上报/未知。
+   */
+  faults: string[] | null;
   storage_free_bytes: number;
   /** 设备上报时刻（UTC），用于离线判定与旧帧标记 */
   last_seen: ISODateTime;
   /** 乐观锁版本，每次状态变更 +1 */
   state_version: number;
+  /** 任务状态版本，只在 task_state 变化时 +1；指令下发的前置条件 */
+  task_state_version: number;
 }
 
 /**
@@ -269,8 +278,10 @@ export interface Command {
   session_id: SessionId | null;
   /** 指令所属任务；snapshot/sync_time/reboot 为 null */
   job_id: JobId | null;
-  /** 下发时设备的状态版本，不匹配返回 409，防按键与网页同时操作 */
+  /** 下发时的设备全量状态版本，仅作诊断记录，不参与校验 */
   expected_state_version: number;
+  /** 下发时的任务状态版本；设备任务态已变时返回 409 */
+  expected_task_state_version: number | null;
   action: CommandAction;
   issued_at: ISODateTime;
   expires_at: ISODateTime;
