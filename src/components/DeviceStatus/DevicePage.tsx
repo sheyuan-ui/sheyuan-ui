@@ -95,7 +95,24 @@ interface ManagedDevice {
   faults?: string[] | null;
   hubReachable?: boolean | null;
   cloudReachable?: boolean | null;
+  wifiSsid?: string | null;
   storageFreeBytes?: number | null;
+  storageTotalBytes?: number | null;
+  boardMemAvailableMb?: number | null;
+  boardCpuLoadPct?: number | null;
+  boardPlatform?: string | null;
+  powerLastSessionClosed?: boolean | null;
+  storageMounted?: boolean | null;
+  storageReadonly?: boolean | null;
+  lampSendOk?: boolean | null;
+  lampLastCode?: string | null;
+  lampEffect?: string | null;
+  lampSeq?: number | null;
+  lampLit?: boolean | null;
+  lampColor?: string | null;
+  screenHeartbeatOk?: boolean | null;
+  screenLastAckAgeMs?: number | null;
+  screenHbMissed?: number | null;
 }
 
 const INITIAL_DEVICES: ManagedDevice[] = [
@@ -293,10 +310,21 @@ const EMPTY_READING: HardwareReading = {
 const reachText = (value: boolean | null | undefined): string =>
   value === null || value === undefined ? "--" : value ? "可达" : "不可达";
 
-const formatFreeBytes = (bytes: number | null | undefined): string => {
-  if (bytes === null || bytes === undefined) return "--";
+const formatBytes = (bytes: number): string => {
   const gb = bytes / 1024 ** 3;
   return `${gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
+};
+
+const formatStorage = (
+  freeBytes: number | null | undefined,
+  totalBytes: number | null | undefined,
+): string => {
+  if (freeBytes === null || freeBytes === undefined) return "--";
+  if (totalBytes === null || totalBytes === undefined || totalBytes <= 0) {
+    return formatBytes(freeBytes);
+  }
+  const pct = Math.round((freeBytes / totalBytes) * 100);
+  return `${formatBytes(freeBytes)} / ${formatBytes(totalBytes)} · ${pct}%`;
 };
 
 /** 演示设备读预置表，真实设备只展示接口确实提供的项，其余保持 -- */
@@ -307,7 +335,7 @@ const readingFor = (device: ManagedDevice): HardwareReading => {
     ...EMPTY_READING,
     mgmt: reachText(device.hubReachable),
     inet: reachText(device.cloudReachable),
-    free: formatFreeBytes(device.storageFreeBytes),
+    free: formatStorage(device.storageFreeBytes, device.storageTotalBytes),
   };
 };
 
@@ -331,44 +359,77 @@ const readingNum = (text: string) => {
 const badValue = (value: string, bad: string, tone: Tone): Tone | undefined =>
   value === "--" ? "dim" : value === bad ? tone : undefined;
 
-/** 单台设备的信号清单：类别按固定顺序排列 */
+const boolText = (value: boolean | null | undefined, yes: string, no: string): string =>
+  value === null || value === undefined ? "--" : value ? yes : no;
+const numText = (value: number | null | undefined, unit = ""): string =>
+  value === null || value === undefined ? "--" : `${value}${unit}`;
+const textValue = (value: string | null | undefined): string =>
+  value === null || value === undefined || value === "" ? "--" : value;
+
+/** 设备没发的信号整行去掉，整组为空则该组不出现，避免真实设备显示一片 -- */
+const presentOnly = (items: SignalItem[]): SignalItem[] =>
+  items.filter((item) => item.value !== "--");
+
+/**
+ * 单台设备的信号清单：类别按固定顺序排列。
+ * 演示设备展示预置表里的计算板/相机/推流信号；
+ * 真实设备只展示心跳确实带回的信号，没发的组不出现。
+ */
 const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
+  const preset = HARDWARE[device.id];
   const h = readingFor(device);
-  const temp = readingNum(h.temp);
   const freePct = h.free.includes("·") ? readingNum(h.free.split("·")[1]) : null;
-  const writeFails = readingNum(h.writeFails);
-  const battery = device.battery;
-  return [
-    {
-      key: "board",
-      label: "计算板",
-      advanced: true,
-      items: [
-        { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
-        { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
-        { label: "推理耗时", value: h.infer },
-      ],
-    },
-    {
-      key: "camera",
-      label: "相机",
-      advanced: true,
-      items: [
-        { label: "末帧年龄", value: h.frameAge },
-        { label: "帧率", value: h.fps, tone: h.fps === "0 fps" ? "danger" : undefined },
-        { label: "丢帧率", value: h.drop },
-      ],
-    },
-    {
-      key: "network",
-      label: "网络",
-      items: [
-        { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
-        { label: "管理服务可达", value: h.mgmt, tone: badValue(h.mgmt, "不可达", "gold") },
-        { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
-      ],
-    },
-    {
+  const groups: SignalGroup[] = [];
+
+  if (preset) {
+    const temp = readingNum(h.temp);
+    groups.push(
+      {
+        key: "board",
+        label: "计算板",
+        advanced: true,
+        items: [
+          { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
+          { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
+          { label: "推理耗时", value: h.infer },
+        ],
+      },
+      {
+        key: "camera",
+        label: "相机",
+        advanced: true,
+        items: [
+          { label: "末帧年龄", value: h.frameAge },
+          { label: "帧率", value: h.fps, tone: h.fps === "0 fps" ? "danger" : undefined },
+          { label: "丢帧率", value: h.drop },
+        ],
+      },
+    );
+  } else {
+    const boardItems = presentOnly([
+      { label: "平台", value: textValue(device.boardPlatform) },
+      { label: "CPU 负载", value: numText(device.boardCpuLoadPct, "%") },
+      { label: "可用内存", value: numText(device.boardMemAvailableMb, " MB") },
+    ]);
+    if (boardItems.length > 0) {
+      groups.push({ key: "board", label: "计算板", advanced: true, items: boardItems });
+    }
+  }
+
+  const ssid = textValue(device.wifiSsid);
+  groups.push({
+    key: "network",
+    label: "网络",
+    items: [
+      ...(ssid === "--" ? [] : [{ label: "Wi-Fi 名称", value: ssid }]),
+      { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
+      { label: "管理服务可达", value: h.mgmt, tone: badValue(h.mgmt, "不可达", "gold") },
+      { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
+    ],
+  });
+
+  if (preset) {
+    groups.push({
       key: "stream",
       label: "预览推流",
       advanced: true,
@@ -376,19 +437,30 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
         { label: "端到端延迟", value: h.latency },
         { label: "首帧时间", value: h.firstFrame },
       ],
-    },
-    {
-      key: "battery",
-      label: "电池",
-      items: [
-        {
-          label: "电量",
-          value: battery === null ? "--" : `${battery}%`,
-          tone: battery === null ? "dim" : battery < 10 ? "danger" : battery < 45 ? "gold" : undefined,
-        },
-      ],
-    },
-    {
+    });
+  }
+
+  groups.push({
+    key: "battery",
+    label: "电池",
+    items: [
+      {
+        label: "电量",
+        value: device.battery === null ? "--" : `${device.battery}%`,
+        tone:
+          device.battery === null
+            ? "dim"
+            : device.battery < 10
+              ? "danger"
+              : device.battery < 45
+                ? "gold"
+                : undefined,
+      },
+    ],
+  });
+
+  if (preset) {
+    groups.push({
       key: "power",
       label: "电源通路",
       advanced: true,
@@ -399,25 +471,70 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
           tone: h.shutdown === "异常" ? "danger" : h.shutdown === "未知" ? "dim" : undefined,
         },
       ],
-    },
+    });
+  } else {
+    const shutdown = boolText(device.powerLastSessionClosed, "正常", "异常");
+    const powerItems = presentOnly([
+      { label: "上次是否正常关闭", value: shutdown, tone: badValue(shutdown, "异常", "danger") },
+    ]);
+    if (powerItems.length > 0) {
+      groups.push({ key: "power", label: "电源通路", advanced: true, items: powerItems });
+    }
+  }
+
+  const storageItems: SignalItem[] = [
     {
-      key: "storage",
-      label: "存储",
-      items: [
-        {
-          label: "剩余空间",
-          value: h.free,
-          tone: freePct !== null && freePct < 20 ? (freePct < 10 ? "danger" : "gold") : undefined,
-        },
-        { label: "待上传量", value: device.pendingSize },
-        {
-          label: "写盘失败次数",
-          value: h.writeFails,
-          tone: writeFails !== null && writeFails > 0 ? "danger" : undefined,
-        },
-      ],
+      label: "剩余空间",
+      value: h.free,
+      tone: freePct !== null && freePct < 20 ? (freePct < 10 ? "danger" : "gold") : undefined,
     },
+    { label: "待上传量", value: device.pendingSize },
   ];
+  if (preset) {
+    const writeFails = readingNum(h.writeFails);
+    storageItems.push({
+      label: "写盘失败次数",
+      value: h.writeFails,
+      tone: writeFails !== null && writeFails > 0 ? "danger" : undefined,
+    });
+  }
+  const mounted = boolText(device.storageMounted, "已挂载", "未挂载");
+  const readonly = boolText(device.storageReadonly, "只读", "可写");
+  storageItems.push(
+    ...presentOnly([
+      { label: "分区挂载", value: mounted, tone: badValue(mounted, "未挂载", "danger") },
+      { label: "分区读写", value: readonly, tone: badValue(readonly, "只读", "gold") },
+    ]),
+  );
+  groups.push({ key: "storage", label: "存储", items: storageItems });
+
+  if (!preset) {
+    const sendOk = boolText(device.lampSendOk, "成功", "失败");
+    const lampItems = presentOnly([
+      { label: "下发是否成功", value: sendOk, tone: badValue(sendOk, "失败", "danger") },
+      { label: "最近灯效码", value: textValue(device.lampLastCode) },
+      { label: "当前灯效", value: textValue(device.lampEffect) },
+      { label: "亮灭", value: boolText(device.lampLit, "亮", "灭") },
+      { label: "灯色", value: textValue(device.lampColor) },
+      { label: "下发序号", value: numText(device.lampSeq) },
+    ]);
+    if (lampItems.length > 0) {
+      groups.push({ key: "lamp", label: "状态灯", advanced: true, items: lampItems });
+    }
+
+    const screenOk = boolText(device.screenHeartbeatOk, "正常", "异常");
+    const missed = device.screenHbMissed ?? null;
+    const screenItems = presentOnly([
+      { label: "心跳应答", value: screenOk, tone: badValue(screenOk, "异常", "danger") },
+      { label: "距上次应答", value: numText(device.screenLastAckAgeMs, " ms") },
+      { label: "连续未应答次数", value: numText(missed), tone: missed !== null && missed > 0 ? "gold" : undefined },
+    ]);
+    if (screenItems.length > 0) {
+      groups.push({ key: "screen", label: "小屏", advanced: true, items: screenItems });
+    }
+  }
+
+  return groups;
 };
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
@@ -539,7 +656,24 @@ const fromSummary = (summary: DeviceSummary): ManagedDevice => {
     faults,
     hubReachable: status?.hub_reachable ?? null,
     cloudReachable: status?.cloud_reachable ?? null,
+    wifiSsid: status?.wifi.ssid ?? null,
     storageFreeBytes: status?.storage_free_bytes ?? null,
+    storageTotalBytes: status?.storage_total_bytes ?? null,
+    boardMemAvailableMb: status?.board_mem_available_mb ?? null,
+    boardCpuLoadPct: status?.board_cpu_load_pct ?? null,
+    boardPlatform: status?.board_platform ?? null,
+    powerLastSessionClosed: status?.power_last_session_closed ?? null,
+    storageMounted: status?.storage_mounted ?? null,
+    storageReadonly: status?.storage_readonly ?? null,
+    lampSendOk: status?.lamp_send_ok ?? null,
+    lampLastCode: status?.lamp_last_code ?? null,
+    lampEffect: status?.lamp_effect ?? null,
+    lampSeq: status?.lamp_seq ?? null,
+    lampLit: status?.lamp_lit ?? null,
+    lampColor: status?.lamp_color ?? null,
+    screenHeartbeatOk: status?.screen_heartbeat_ok ?? null,
+    screenLastAckAgeMs: status?.screen_last_ack_age_ms ?? null,
+    screenHbMissed: status?.screen_hb_missed ?? null,
   };
 };
 
