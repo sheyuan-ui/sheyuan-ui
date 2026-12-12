@@ -23,6 +23,7 @@ type DeviceCloser = (reason: string) => void;
 
 export interface HubOptions {
   token?: string;
+  path?: string;
   authorizeFrames?: (token: string | null) => boolean;
 }
 
@@ -31,9 +32,11 @@ export interface HubOptions {
  * 连接时可用 ?topics=device.status,upload.progress 指定主题，缺省订阅全部。
  * 消息格式：{ topic, data, sent_at }
  *
- * 升级请求由 create-server 统一分流后交给 handleUpgrade，避免与设备通道抢占 upgrade。
+ * 浏览器推送、设备长连接与信令通道共用同一个 HTTP server，upgrade 由 create-server 按路径统一分发，
+ * 这里用 noServer 模式避免互相抢连接。
  */
 export class Hub {
+  readonly path: string;
   private readonly wss: WebSocketServer;
   private readonly states = new WeakMap<WebSocket, ClientState>();
   private readonly token: string | undefined;
@@ -43,13 +46,15 @@ export class Hub {
 
   constructor(options: HubOptions = {}) {
     this.token = options.token;
+    this.path = options.path ?? "/ws";
     this.authorizeFrames = options.authorizeFrames ?? (() => true);
     this.wss = new WebSocketServer({ noServer: true });
     this.wss.on("connection", (socket, request) => {
-      this.handleConnection(socket, request.url ?? "/ws");
+      this.handleConnection(socket, request.url ?? this.path);
     });
   }
 
+  /** 路径匹配后由统一升级分发器调用 */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     this.wss.handleUpgrade(req, socket, head, (client) => {
       this.wss.emit("connection", client, req);

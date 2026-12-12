@@ -185,12 +185,4 @@ export function registerDeviceRoutes(router: Router): void {
       };
     });
   });
-
-  router.add("POST", API.previewOffer(":id"), (ctx) => {
-    ctx.req.resume();
-    throw new HttpError(
-      "DEVICE_UNREACHABLE",
-      "预览转发通道未接入（WEB-03/06），当前无法协商 WebRTC",
-    );
-  });
 }

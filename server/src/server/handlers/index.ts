@@ -6,6 +6,7 @@ import { registerDeviceCodeRoutes } from "./device-codes.ts";
 import { registerEvaluationRoutes } from "./evaluations.ts";
 import { registerEventRoutes } from "./events.ts";
 import { registerJobRoutes } from "./jobs.ts";
+import { registerPreviewRoutes } from "./preview.ts";
 import { registerSessionRoutes } from "./sessions.ts";
 import { registerUploadRoutes } from "./uploads.ts";
 import { registerUserRoutes } from "./users.ts";
@@ -15,6 +16,7 @@ export function registerAllRoutes(router: Router): void {
   registerUserRoutes(router);
   registerDeviceRoutes(router);
   registerDeviceCodeRoutes(router);
+  registerPreviewRoutes(router);
   registerJobRoutes(router);
   registerSessionRoutes(router);
   registerEvaluationRoutes(router);

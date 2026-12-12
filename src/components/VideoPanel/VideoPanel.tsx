@@ -1,6 +1,8 @@
 import { styled } from "@mui/material/styles";
+import { USE_MOCK } from "../../api/client";
 import { HUD } from "../../theme/theme";
 import ShotPanel from "../Hud/ShotPanel";
+import LiveFeed from "./LiveFeed";
 
 export type CameraEye = "left" | "right";
 
@@ -72,9 +74,13 @@ const EyeLabel = styled("div")({
 type EyeState = "dual" | "expanded" | "collapsed";
 
 /** 单路画面格：靠 flex-grow 过渡实现双目 ⇄ 单画面的平滑缩放 */
-const EyeShot = styled(ShotPanel)<{ $state: EyeState }>(({ $state }) => ({
+const EyeCell = styled("div")<{ $state: EyeState }>(({ $state }) => ({
+  position: "relative",
+  display: "flex",
   flex: $state === "collapsed" ? "0 1 0px" : "1 1 0px",
   minWidth: 0,
+  minHeight: 0,
+  overflow: "hidden",
   opacity: $state === "collapsed" ? 0 : 1,
   pointerEvents: $state === "collapsed" ? "none" : "auto",
   transition:
@@ -89,40 +95,50 @@ interface VideoPanelProps {
 }
 
 /**
- * 主视图：左右目两路采集画面拼成一块，各自半区内按原始比例完整显示。
- * 双击某一路画面 → 该路平滑放大成单画面（另一路收拢淡出）；再双击放大中的画面 → 回到双目。
- * 单画面态下滚轮以光标为锚点放大/缩小画面（1×–4×）。
- * 目前两路都先用同一张演示截图占位。
+ * 主视图：左右目两路画面拼成一块，各自半区内按原始比例完整显示。
+ * - 实时联调（VITE_USE_MOCK=false）走 LiveFeed：WebRTC 优先，失败可 JPEG 回退。
+ * - 本地演示（默认 mock）仍用演示截图占位，方便没有后端时打开界面。
+ * 双击某一路画面 → 该路平滑放大成单画面；再双击 → 回到双目。
  */
 export default function VideoPanel({ deviceId, expanded, onToggle }: VideoPanelProps) {
   const stateOf = (eye: CameraEye): EyeState =>
     expanded === null ? "dual" : expanded === eye ? "expanded" : "collapsed";
   const feed = feedFor(deviceId);
   const deviceText = deviceId ?? "未选择设备";
+  const demo = USE_MOCK || deviceId === null;
+
+  const renderEye = (eye: CameraEye, label: string) =>
+    demo ? (
+      <ShotPanel
+        src={feed.src}
+        imageFilter={feed.filter}
+        alt={`${deviceText} ${label}采集画面 · 双手关键点实时追踪`}
+        onPictureDoubleClick={() => onToggle(eye)}
+        wheelZoom={expanded === eye}
+        style={{ flex: 1 }}
+      />
+    ) : (
+      <LiveFeed
+        deviceId={deviceId}
+        eye={eye}
+        alt={`${deviceText} ${label}实时画面`}
+        demoSrc={feed.src}
+        demoFilter={feed.filter}
+        onPictureDoubleClick={() => onToggle(eye)}
+      />
+    );
 
   return (
     <Eyes>
       <DeviceBadge>{deviceText}</DeviceBadge>
-      <EyeShot
-        $state={stateOf("left")}
-        src={feed.src}
-        imageFilter={feed.filter}
-        alt={`${deviceText} 左目采集画面 · 双手关键点实时追踪`}
-        onPictureDoubleClick={() => onToggle("left")}
-        wheelZoom={expanded === "left"}
-      >
+      <EyeCell $state={stateOf("left")}>
+        {renderEye("left", "左目")}
         <EyeLabel>左目</EyeLabel>
-      </EyeShot>
-      <EyeShot
-        $state={stateOf("right")}
-        src={feed.src}
-        imageFilter={feed.filter}
-        alt={`${deviceText} 右目采集画面 · 双手关键点实时追踪`}
-        onPictureDoubleClick={() => onToggle("right")}
-        wheelZoom={expanded === "right"}
-      >
+      </EyeCell>
+      <EyeCell $state={stateOf("right")}>
+        {renderEye("right", "右目")}
         <EyeLabel>右目</EyeLabel>
-      </EyeShot>
+      </EyeCell>
     </Eyes>
   );
 }

@@ -10,6 +10,7 @@ import type { AuthUser } from "../auth/roles.ts";
 import { AuthService } from "../auth/service.ts";
 import type { Db } from "../db/index.ts";
 import { nowIso } from "../db/time.ts";
+import { gatewayFromEnv, type MediaGateway } from "../preview/gateway.ts";
 import { createRepositories } from "../repos/index.ts";
 import { DEMO_HTML } from "./demo.ts";
 import { createDeviceGateway } from "./device-gateway.ts";
@@ -21,6 +22,7 @@ import { HttpError, toErrorPayload } from "./http-errors.ts";
 import { recordAccessDenied } from "./middleware/audit.ts";
 import { enforcePolicy, isDeviceRoute, requiredPolicy } from "./middleware/roles.ts";
 import { Router, type DeviceCodeContext, type RequestContext, type RouteResult } from "./router.ts";
+import { SignalChannel } from "./signal.ts";
 import { createCommandSweeper, createOfflineSweeper, type CommandSweeper, type OfflineSweeper } from "./sweeper.ts";
 
 export interface HelmetServerOptions {
@@ -48,11 +50,17 @@ export interface HelmetServerOptions {
   sessionOfflineGraceMs?: number;
   /** 指令超时判定轮询间隔，默认 1 秒 */
   commandSweepIntervalMs?: number;
+  /** 预览协商网关；未提供时按 HELMET_HUB_MEDIA_GATEWAY_URL 选择实现 */
+  mediaGateway?: MediaGateway;
+  /** 预览会话有效期，默认 120 秒 */
+  previewTtlMs?: number;
 }
 
 export interface HelmetServer {
   server: Server;
   hub: Hub;
+  /** 双向信令通道（/ws/signal）：trickle ICE 与关闭通知 */
+  signal: SignalChannel;
   /** 心跳超时判定任务：listen 时启动，close 时停止；run() 可手动触发一次 */
   sweeper: OfflineSweeper;
   /** 指令超时判定任务：listen 时启动，close 时停止；run() 可手动触发一次 */
@@ -138,6 +146,15 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     authorizeFrames: (token) => options.requireAuth !== true ||
       (token !== null && authService.authenticate(`Bearer ${token}`) !== null),
   });
+  const mediaGateway = options.mediaGateway ?? gatewayFromEnv();
+  const signal = new SignalChannel({
+    authService,
+    repos,
+    gateway: mediaGateway,
+    requireAuth: options.requireAuth,
+    logger: options.logger,
+  });
+  const previewTtlMs = options.previewTtlMs ?? 120_000;
   const sweeper = createOfflineSweeper(repos, hub, {
     heartbeatIntervalMs: options.heartbeatIntervalMs,
     offlineTimeoutMs: options.offlineTimeoutMs,
@@ -156,11 +173,15 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     logger: options.logger,
   });
 
-  // 浏览器 /ws 与设备 /device 共用 8080，按路径分流 upgrade
+  // 浏览器 /ws、预览信令 /ws/signal 与设备 /device 共用 8080，按路径分流 upgrade
   server.on("upgrade", (req, socket, head) => {
     const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
-    if (pathname === "/ws") {
+    if (pathname === hub.path) {
       hub.handleUpgrade(req, socket, head);
+      return;
+    }
+    if (pathname === signal.path) {
+      signal.handleUpgrade(req, socket, head);
       return;
     }
     if (pathname === "/device") {
@@ -265,6 +286,8 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
           heartbeatIntervalMs: sweeper.heartbeatIntervalMs,
           offlineTimeoutMs: sweeper.offlineTimeoutMs,
         },
+        mediaGateway,
+        previewTtlMs,
       };
       const result: RouteResult = await match.handler(ctx);
       // 附件原文直接回二进制，其余统一 { data, request_id } 包装
@@ -311,6 +334,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
   return {
     server,
     hub,
+    signal,
     sweeper,
     commandSweeper,
     listen(port = 8080, host = "0.0.0.0") {
@@ -343,6 +367,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
       commandSweeper.stop();
       deviceGateway.close();
       hub.close();
+      signal.close();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
         server.closeIdleConnections();

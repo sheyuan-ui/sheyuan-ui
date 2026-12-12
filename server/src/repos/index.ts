@@ -7,6 +7,7 @@ import { EventRepository } from "./events.ts";
 import { IdempotencyRepository } from "./idempotency.ts";
 import { JobRepository } from "./jobs.ts";
 import { PresenceRepository } from "./presence.ts";
+import { PreviewRepository } from "./previews.ts";
 import { RefreshTokenRepository } from "./refresh-tokens.ts";
 import { SessionRepository } from "./sessions.ts";
 import { UploadRepository } from "./uploads.ts";
@@ -27,6 +28,12 @@ export { IdempotencyRepository, type IdempotencyReservation } from "./idempotenc
 export { JobRepository, type JobFilter } from "./jobs.ts";
 export { PresenceRepository, type PresenceRecord } from "./presence.ts";
 export {
+  PreviewRepository,
+  type CreatePreviewInput,
+  type PreviewRecord,
+  type PreviewState,
+} from "./previews.ts";
+export {
   SessionRepository,
   type ScoreChangeReason,
   type ScoreVersion,
@@ -43,6 +50,7 @@ export { UserRepository, type UserRecord, type UserStatus, type CreateUserInput 
 export interface Repositories {
   devices: DeviceRepository;
   presence: PresenceRepository;
+  previews: PreviewRepository;
   jobs: JobRepository;
   sessions: SessionRepository;
   evaluations: EvaluationRepository;
@@ -60,6 +68,7 @@ export function createRepositories(db: Db): Repositories {
   return {
     devices: new DeviceRepository(db),
     presence: new PresenceRepository(db),
+    previews: new PreviewRepository(db),
     jobs: new JobRepository(db),
     sessions,
     evaluations: new EvaluationRepository(db, sessions),
