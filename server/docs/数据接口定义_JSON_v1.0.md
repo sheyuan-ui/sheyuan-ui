@@ -150,9 +150,27 @@ ws://<现场机器 IP>:8080/ws
 | task_state | enum | idle / starting / recording / paused / stopping / error |
 | faults | string[] \| null | 当前故障快照；`[]` 无故障，`null` 未上报/未知；未知码原样保留；阻断/非阻断见 T16 §3.2.1 |
 | storage_free_bytes | number | 剩余存储（字节） |
+| storage_total_bytes | number \| null | 剩余空间所属分区的总容量（字节）；旧设备未上报为 `null` |
+| board_mem_available_mb | number \| null | 计算板可用内存（MB），≥ 0 |
+| board_cpu_load_pct | number \| null | 计算板 CPU 负载（%），0–100 |
+| board_platform | string \| null | 计算板平台标识 |
+| power_last_session_closed | boolean \| null | 上次会话是否正常关闭 |
+| storage_mounted | boolean \| null | 存储分区是否已挂载 |
+| storage_readonly | boolean \| null | 存储分区是否只读 |
+| lamp_send_ok | boolean \| null | 状态灯驱动发送是否成功 |
+| lamp_last_code | string \| null | 最近一次下发的灯效码 |
+| lamp_effect | string \| null | 当前灯效 |
+| lamp_seq | number \| null | 状态灯下发序号，≥ 0 |
+| lamp_lit | boolean \| null | 亮/灭；记录的是已下发目标，不是物理点亮确认 |
+| lamp_color | string \| null | 灯色 |
+| screen_heartbeat_ok | boolean \| null | 小屏最近一次心跳应答是否正常 |
+| screen_last_ack_age_ms | number \| null | 距上次应答的毫秒数，≥ 0 |
+| screen_hb_missed | number \| null | 连续未应答次数，≥ 0 |
 | last_seen | ISO | 设备上报时刻 |
 | state_version | number | 任意状态变化的版本，用于心跳去重 |
 | task_state_version | number | 仅 `task_state` 变化时 +1，指令冲突校验依据 |
+
+设备侧必要信号全部可空：旧设备不传，或设备按《设备接口必要定义》传 `-10000` 哨兵时，服务端一律存 `null`，不拒绝心跳、也不把 `-10000` 当业务值。字段含义与阻塞项见 T16 §3.2 / §3.2.2。
 
 ### 4.2 DeviceRuntimeView（四态派生，不入库）
 
@@ -401,6 +419,7 @@ HTTP 只剩注册一个接口；心跳、指令推送与回执统一走 `/device
   "cloud_reachable": false,
   "task_state": "recording",
   "storage_free_bytes": 31204147200,
+  "storage_total_bytes": 68719476736,
   "state_version": 42,
   "task_state_version": 7,
   "last_seen": "2026-11-26T09:27:14.298Z"
@@ -409,6 +428,7 @@ HTTP 只剩注册一个接口；心跳、指令推送与回执统一走 `/device
 
 - `state_version` 小于服务端已存版本的视为陈旧数据，忽略不报错；`task_state_version` 只在 `task_state` 变化时递增
 - 电量不可读时传 `null`，不要传 0
+- 设备侧必要信号（`board_*` / `power_last_session_closed` / `storage_mounted` / `storage_readonly` / `lamp_*` / `screen_*`）全部可选；无值可省略、传 `null` 或传 `-10000`，服务端统一存 `null`
 - `hub_reachable` 已废弃，可继续发送但值被忽略
 - 长连接异常断开或超过 `offline_timeout_ms` 无心跳即判离线；作业中掉线按会话 `aborted` 收口，不补传
 - 完整字段、鉴权与错误码见《设备接入协议_WebSocket_v1.1.md》

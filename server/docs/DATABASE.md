@@ -63,11 +63,24 @@ erDiagram
 | `task_state` | 六值枚举 |
 | `faults` | JSON 字符串数组（`TEXT`，可空）；`NULL` = 未上报/未知，`'[]'` = 明确无故障；未知码原样保留 |
 | `storage_free_bytes` | ≥ 0 |
+| `storage_total_bytes` | `NULL` 或 > 0；旧设备未上报为 `NULL` |
+| `board_mem_available_mb` | `NULL` 或 ≥ 0；设备侧必要信号，旧设备不传或传 `-10000` 时为 `NULL` |
+| `board_cpu_load_pct` | `NULL` 或 0–100 |
+| `board_platform` | TEXT，可空 |
+| `power_last_session_closed` | `NULL` 或 0/1 |
+| `storage_mounted`、`storage_readonly` | `NULL` 或 0/1 |
+| `lamp_send_ok`、`lamp_lit` | `NULL` 或 0/1 |
+| `lamp_last_code`、`lamp_effect`、`lamp_color` | TEXT，可空 |
+| `lamp_seq` | `NULL` 或 ≥ 0 |
+| `screen_heartbeat_ok` | `NULL` 或 0/1 |
+| `screen_last_ack_age_ms`、`screen_hb_missed` | `NULL` 或 ≥ 0 |
 | `last_seen` | 设备上报时刻（UTC ISO） |
 | `state_version` | 全量状态版本，较小值写入被丢弃 |
 | `task_state_version` | 任务状态版本，只在 `task_state` 变化时 +1；指令下发的前置条件 |
 
 内部列 `received_at` 记录管理服务收到时刻；离线判定用 `last_seen` 与心跳阈值计算，不落库布尔值。
+
+设备侧必要信号由迁移 `0013` 加上，列约束与上表一致；`-10000` 哨兵在入库前就被解析成 `NULL`，库里不会出现该值。
 
 ### 3.2 任务
 
@@ -283,3 +296,13 @@ erDiagram
 - `command` 增 `expected_task_state_version`（可空）：创建指令时只校验此值；`expected_state_version` 降级为诊断记录，不参与校验。
 - 期望任务版本为 `NULL` 时不做版本校验（兼容不带该字段的调用方）。
 - **只增不改**：`0001`–`0009` 校验和不变。
+
+## 15. 设备侧必要信号（新增，`0013_device_signals.sql`）
+
+`device_status` 增 15 列，对应《设备接口必要定义》里当前可实现的设备侧信号：计算板（`board_mem_available_mb` / `board_cpu_load_pct` / `board_platform`）、电源通路（`power_last_session_closed`）、存储挂载（`storage_mounted` / `storage_readonly`）、状态灯（`lamp_send_ok` / `lamp_last_code` / `lamp_effect` / `lamp_seq` / `lamp_lit` / `lamp_color`）、小屏（`screen_heartbeat_ok` / `screen_last_ack_age_ms` / `screen_hb_missed`）。
+
+- **全部可空**：旧设备不发这些字段时存 `NULL`，不加列默认值，避免把“没上报”显示成 0 / false。
+- **`-10000` 不入库**：设备按定义用 `-10000` 表示无值，心跳解析阶段就转成 `NULL`，库里不会出现该值。
+- **布尔存 0/1**：与既有 `hub_reachable` / `cloud_reachable` 一致，仓储层负责与 `boolean | null` 互转。
+- **列约束**：数值列带 `CHECK`（内存、灯序号、应答年龄、未应答次数 ≥ 0；CPU 负载 0–100），布尔列 `IN (0, 1)`。
+- **只增不改**：`0001`–`0012` 校验和不变。

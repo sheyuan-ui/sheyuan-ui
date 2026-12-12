@@ -15,7 +15,7 @@ import { publishCommandResult } from "./command-events.ts";
 import { HttpError } from "./http-errors.ts";
 import type { Hub } from "./hub.ts";
 import { applyCommandResult, applyHeartbeat } from "./session-derive.ts";
-import { asObject, bool, enumOf, int, isoStr, nullableStr, str } from "./validate.ts";
+import { asObject, bool, enumOf, int, isoStr, str } from "./validate.ts";
 
 /**
  * 设备心跳与指令回执的共用落库逻辑。
@@ -33,12 +33,62 @@ export const DEVICE_TASK_STATES: readonly DeviceTaskState[] = [
 
 export const DEVICE_OUTCOMES: readonly CommandOutcome[] = ["completed", "rejected", "failed"];
 
+/**
+ * 设备侧《设备接口必要定义》的无值哨兵：不论声明类型都不是业务值，
+ * 服务端一律按未提供处理，避免把 -10000 当成真实读数落库。
+ */
+const DEVICE_NO_VALUE = -10000;
+
+function isAbsent(value: unknown): boolean {
+  return value === undefined || value === null || value === DEVICE_NO_VALUE;
+}
+
 /** 契约里未知为 null，不得用 0 顶替 */
-function optionalNumber(input: Record<string, unknown>, field: string): number | null {
+function optionalNumber(
+  input: Record<string, unknown>,
+  field: string,
+  options: { min?: number; max?: number } = {},
+): number | null {
   const value = input[field];
-  if (value === undefined || value === null) return null;
+  if (isAbsent(value)) return null;
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new HttpError("INVALID_ARGUMENT", `${field} 必须为数字或 null`);
+  }
+  if (options.min !== undefined && value < options.min) {
+    throw new HttpError("INVALID_ARGUMENT", `${field} 不能小于 ${options.min}`);
+  }
+  if (options.max !== undefined && value > options.max) {
+    throw new HttpError("INVALID_ARGUMENT", `${field} 不能大于 ${options.max}`);
+  }
+  return value;
+}
+
+function optionalInt(
+  input: Record<string, unknown>,
+  field: string,
+  options: { min?: number; max?: number } = {},
+): number | null {
+  const value = optionalNumber(input, field, options);
+  if (value !== null && !Number.isInteger(value)) {
+    throw new HttpError("INVALID_ARGUMENT", `${field} 必须为整数或 null`);
+  }
+  return value;
+}
+
+function optionalBool(input: Record<string, unknown>, field: string): boolean | null {
+  const value = input[field];
+  if (isAbsent(value)) return null;
+  if (typeof value !== "boolean") {
+    throw new HttpError("INVALID_ARGUMENT", `${field} 必须为布尔值或 null`);
+  }
+  return value;
+}
+
+function optionalText(input: Record<string, unknown>, field: string): string | null {
+  const value = input[field];
+  if (isAbsent(value)) return null;
+  if (typeof value !== "string") {
+    throw new HttpError("INVALID_ARGUMENT", `${field} 必须为字符串或 null`);
   }
   return value;
 }
@@ -47,7 +97,7 @@ function readWifi(input: Record<string, unknown>): WifiStatus {
   const wifi = asObject(input.wifi ?? {}, "wifi");
   return {
     connected: bool(wifi, "connected"),
-    ssid: nullableStr(wifi, "ssid"),
+    ssid: optionalText(wifi, "ssid"),
     rssi_dbm: optionalNumber(wifi, "rssi_dbm"),
   };
 }
@@ -81,6 +131,13 @@ export function parseHeartbeatStatus(
   fallback: HeartbeatFallback,
 ): DeviceStatus {
   const stateVersion = int(input, "state_version", { min: 0 });
+  const storageFreeBytes = int(input, "storage_free_bytes", { min: 0 });
+  const storageTotalBytes = optionalInt(input, "storage_total_bytes", { min: 1 });
+  if (storageTotalBytes !== null && storageFreeBytes > storageTotalBytes) {
+    throw new HttpError("INVALID_ARGUMENT", "storage_free_bytes 不能大于 storage_total_bytes", {
+      storage_total_bytes: ">= storage_free_bytes",
+    });
+  }
   const status: DeviceStatus = {
     device_id: deviceId,
     model: input.model === undefined ? fallback.model : str(input, "model"),
@@ -94,7 +151,23 @@ export function parseHeartbeatStatus(
     cloud_reachable: bool(input, "cloud_reachable"),
     task_state: enumOf(input, "task_state", DEVICE_TASK_STATES),
     faults: readFaults(input),
-    storage_free_bytes: int(input, "storage_free_bytes", { min: 0 }),
+    storage_free_bytes: storageFreeBytes,
+    storage_total_bytes: storageTotalBytes,
+    board_mem_available_mb: optionalInt(input, "board_mem_available_mb", { min: 0 }),
+    board_cpu_load_pct: optionalNumber(input, "board_cpu_load_pct", { min: 0, max: 100 }),
+    board_platform: optionalText(input, "board_platform"),
+    power_last_session_closed: optionalBool(input, "power_last_session_closed"),
+    storage_mounted: optionalBool(input, "storage_mounted"),
+    storage_readonly: optionalBool(input, "storage_readonly"),
+    lamp_send_ok: optionalBool(input, "lamp_send_ok"),
+    lamp_last_code: optionalText(input, "lamp_last_code"),
+    lamp_effect: optionalText(input, "lamp_effect"),
+    lamp_seq: optionalInt(input, "lamp_seq", { min: 0 }),
+    lamp_lit: optionalBool(input, "lamp_lit"),
+    lamp_color: optionalText(input, "lamp_color"),
+    screen_heartbeat_ok: optionalBool(input, "screen_heartbeat_ok"),
+    screen_last_ack_age_ms: optionalInt(input, "screen_last_ack_age_ms", { min: 0 }),
+    screen_hb_missed: optionalInt(input, "screen_hb_missed", { min: 0 }),
     last_seen: input.last_seen === undefined ? nowIso() : isoStr(input, "last_seen"),
     state_version: stateVersion,
     // 老设备未发任务版本时退回全量版本，行为与改造前一致

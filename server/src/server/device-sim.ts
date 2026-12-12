@@ -149,6 +149,7 @@ export const DEVICE_SIM_HTML = `<!doctype html>
   var summarySentAt = 0;
   var clockOffset = 0;
   var stopRecordingTimer = null;
+  var lampSeq = 0;
 
   function storageKey() { return "helmet.sim.scores:" + base + ":" + deviceId; }
   function persistScores() {
@@ -254,6 +255,7 @@ export const DEVICE_SIM_HTML = `<!doctype html>
   }
 
   function heartbeatBody() {
+    lampSeq += 1;
     return {
       type: "heartbeat",
       battery_pct: battery,
@@ -263,6 +265,22 @@ export const DEVICE_SIM_HTML = `<!doctype html>
       task_state: taskState,
       faults: faults,
       storage_free_bytes: 34359738368,
+      storage_total_bytes: 68719476736,
+      board_mem_available_mb: 5120,
+      board_cpu_load_pct: 38.5,
+      board_platform: "LubanCat5",
+      power_last_session_closed: true,
+      storage_mounted: true,
+      storage_readonly: false,
+      lamp_send_ok: true,
+      lamp_last_code: "GREEN_SLOW",
+      lamp_effect: "green_slow",
+      lamp_seq: lampSeq,
+      lamp_lit: true,
+      lamp_color: "green",
+      screen_heartbeat_ok: true,
+      screen_last_ack_age_ms: 210,
+      screen_hb_missed: 0,
       state_version: stateVersion,
       task_state_version: taskStateVersion,
       last_seen: new Date().toISOString()

@@ -24,6 +24,22 @@ export interface HeartbeatOverrides {
   hub_reachable?: boolean;
   cloud_reachable?: boolean;
   storage_free_bytes?: number;
+  storage_total_bytes?: number | null;
+  board_mem_available_mb?: number | null;
+  board_cpu_load_pct?: number | null;
+  board_platform?: string | null;
+  power_last_session_closed?: boolean | null;
+  storage_mounted?: boolean | null;
+  storage_readonly?: boolean | null;
+  lamp_send_ok?: boolean | null;
+  lamp_last_code?: string | null;
+  lamp_effect?: string | null;
+  lamp_seq?: number | null;
+  lamp_lit?: boolean | null;
+  lamp_color?: string | null;
+  screen_heartbeat_ok?: boolean | null;
+  screen_last_ack_age_ms?: number | null;
+  screen_hb_missed?: number | null;
   last_seen?: string;
   model?: string;
   firmware_version?: string;
@@ -127,6 +143,7 @@ export class DeviceClient {
       task_state: "idle",
       faults: [],
       storage_free_bytes: 1024,
+      storage_total_bytes: 2048,
       last_seen: new Date().toISOString(),
       ...overrides,
       model: overrides.model ?? DEFAULT_DEVICE.model,

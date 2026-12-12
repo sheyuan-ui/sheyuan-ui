@@ -34,10 +34,32 @@ describe("六对象 mock 样例", () => {
 });
 
 describe("空值语义：未知为 null 仍合法", () => {
-  it("battery_pct / rssi_dbm 为 null 通过", () => {
+  it("battery_pct / rssi_dbm / storage_total_bytes 为 null 通过", () => {
     const data = structuredClone(MOCK_CONTRACT.deviceStatus);
     data.battery_pct = null;
     data.wifi.rssi_dbm = null;
+    data.storage_total_bytes = null;
+    expect(check("deviceStatus", data).valid).toBe(true);
+  });
+
+  it("设备侧必要信号全部为 null 通过（旧设备不发或发 -10000 时的落库结果）", () => {
+    const data = structuredClone(MOCK_CONTRACT.deviceStatus);
+    data.board_mem_available_mb = null;
+    data.board_cpu_load_pct = null;
+    data.board_platform = null;
+    data.power_last_session_closed = null;
+    data.storage_mounted = null;
+    data.storage_readonly = null;
+    data.lamp_send_ok = null;
+    data.lamp_last_code = null;
+    data.lamp_effect = null;
+    data.lamp_seq = null;
+    data.lamp_lit = null;
+    data.lamp_color = null;
+    data.screen_heartbeat_ok = null;
+    data.screen_last_ack_age_ms = null;
+    data.screen_hb_missed = null;
+    expect(check("deviceStatus", data).errors).toEqual([]);
     expect(check("deviceStatus", data).valid).toBe(true);
   });
 
@@ -64,6 +86,17 @@ describe("非法数据必须被拦住", () => {
   it("缺少必填字段 battery_pct", () => {
     const data = structuredClone(MOCK_CONTRACT.deviceStatus) as unknown as Record<string, unknown>;
     delete data.battery_pct;
+    expect(check("deviceStatus", data).valid).toBe(false);
+  });
+
+  it("board_cpu_load_pct 超出 0–100", () => {
+    const data = { ...MOCK_CONTRACT.deviceStatus, board_cpu_load_pct: 120 };
+    expect(check("deviceStatus", data).valid).toBe(false);
+  });
+
+  it("缺少必填字段 lamp_seq", () => {
+    const data = structuredClone(MOCK_CONTRACT.deviceStatus) as unknown as Record<string, unknown>;
+    delete data.lamp_seq;
     expect(check("deviceStatus", data).valid).toBe(false);
   });
 

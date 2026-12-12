@@ -173,6 +173,22 @@ sequenceDiagram
   "task_state": "recording",
   "faults": [],
   "storage_free_bytes": 31204147200,
+  "storage_total_bytes": 68719476736,
+  "board_mem_available_mb": 5120,
+  "board_cpu_load_pct": 38.5,
+  "board_platform": "LubanCat5",
+  "power_last_session_closed": true,
+  "storage_mounted": true,
+  "storage_readonly": false,
+  "lamp_send_ok": true,
+  "lamp_last_code": "GREEN_SLOW",
+  "lamp_effect": "green_slow",
+  "lamp_seq": 128,
+  "lamp_lit": true,
+  "lamp_color": "green",
+  "screen_heartbeat_ok": true,
+  "screen_last_ack_age_ms": 210,
+  "screen_hb_missed": 0,
   "state_version": 42,
   "task_state_version": 7,
   "last_seen": "2026-12-04T02:10:00.123Z"
@@ -180,6 +196,9 @@ sequenceDiagram
 ```
 
 - 电量不可读时传 `null`，**不得传 0**。
+- `storage_total_bytes` 是 `storage_free_bytes` 所属分区的总容量，可选；旧设备省略时服务端保存为 `null`。两者都有时用 `free / total` 计算使用率；`free > total` 返回 `INVALID_ARGUMENT`。
+- 设备侧必要信号（`board_*` / `power_last_session_closed` / `storage_mounted` / `storage_readonly` / `lamp_*` / `screen_*`）全部可选，字段含义与取值范围见 T16 §3.2；旧设备不发不影响心跳。
+- **无值统一用 `-10000`**（对齐《设备接口必要定义》）：可选字段省略、发 `null`、发 `-10000` 等价，服务端一律存 `null`，不拒绝心跳、也不把 `-10000` 当业务值。必填字段（`state_version` / `storage_free_bytes` / `task_state` / `wifi.connected` / `cloud_reachable`）不接受 `-10000`，发了回 `INVALID_ARGUMENT`。
 - `state_version` 任一状态变化 +1；服务端收到比已存值小的版本直接忽略，不回错误。
 - `task_state_version` 只在 `task_state` 变化时 +1；其余字段变化不动它。未上报时服务端按 `state_version` 兜底。
 - `faults` 是当前故障快照，字符串数组：缺省或 `null` = 未知（老设备），`[]` = 明确无故障；可多值、去重、顺序无关。V1 枚举：

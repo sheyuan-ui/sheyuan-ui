@@ -63,6 +63,22 @@ interface StatusRow {
   task_state: DeviceTaskState;
   faults: string | null;
   storage_free_bytes: number;
+  storage_total_bytes: number | null;
+  board_mem_available_mb: number | null;
+  board_cpu_load_pct: number | null;
+  board_platform: string | null;
+  power_last_session_closed: number | null;
+  storage_mounted: number | null;
+  storage_readonly: number | null;
+  lamp_send_ok: number | null;
+  lamp_last_code: string | null;
+  lamp_effect: string | null;
+  lamp_seq: number | null;
+  lamp_lit: number | null;
+  lamp_color: string | null;
+  screen_heartbeat_ok: number | null;
+  screen_last_ack_age_ms: number | null;
+  screen_hb_missed: number | null;
   last_seen: string;
   state_version: number;
   task_state_version: number;
@@ -97,10 +113,34 @@ function toStatus(row: StatusRow): DeviceStatus {
     task_state: row.task_state,
     faults: row.faults === null ? null : (JSON.parse(row.faults) as string[]),
     storage_free_bytes: row.storage_free_bytes,
+    storage_total_bytes: row.storage_total_bytes,
+    board_mem_available_mb: row.board_mem_available_mb,
+    board_cpu_load_pct: row.board_cpu_load_pct,
+    board_platform: row.board_platform,
+    power_last_session_closed: toNullableBool(row.power_last_session_closed),
+    storage_mounted: toNullableBool(row.storage_mounted),
+    storage_readonly: toNullableBool(row.storage_readonly),
+    lamp_send_ok: toNullableBool(row.lamp_send_ok),
+    lamp_last_code: row.lamp_last_code,
+    lamp_effect: row.lamp_effect,
+    lamp_seq: row.lamp_seq,
+    lamp_lit: toNullableBool(row.lamp_lit),
+    lamp_color: row.lamp_color,
+    screen_heartbeat_ok: toNullableBool(row.screen_heartbeat_ok),
+    screen_last_ack_age_ms: row.screen_last_ack_age_ms,
+    screen_hb_missed: row.screen_hb_missed,
     last_seen: row.last_seen,
     state_version: row.state_version,
     task_state_version: row.task_state_version,
   };
+}
+
+function toNullableBool(value: number | null): boolean | null {
+  return value === null ? null : value === 1;
+}
+
+function fromNullableBool(value: boolean | null): number | null {
+  return value === null ? null : value ? 1 : 0;
 }
 
 export class DeviceRepository {
@@ -208,8 +248,13 @@ export class DeviceRepository {
              device_id, model, firmware_version, battery_pct,
              wifi_connected, wifi_ssid, wifi_rssi_dbm,
              hub_reachable, cloud_reachable, task_state, faults,
-             storage_free_bytes, last_seen, state_version, task_state_version, received_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             storage_free_bytes, storage_total_bytes,
+             board_mem_available_mb, board_cpu_load_pct, board_platform,
+             power_last_session_closed, storage_mounted, storage_readonly,
+             lamp_send_ok, lamp_last_code, lamp_effect, lamp_seq, lamp_lit, lamp_color,
+             screen_heartbeat_ok, screen_last_ack_age_ms, screen_hb_missed,
+             last_seen, state_version, task_state_version, received_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (device_id) DO UPDATE SET
              model = excluded.model,
              firmware_version = excluded.firmware_version,
@@ -222,6 +267,22 @@ export class DeviceRepository {
              task_state = excluded.task_state,
              faults = excluded.faults,
              storage_free_bytes = excluded.storage_free_bytes,
+             storage_total_bytes = excluded.storage_total_bytes,
+             board_mem_available_mb = excluded.board_mem_available_mb,
+             board_cpu_load_pct = excluded.board_cpu_load_pct,
+             board_platform = excluded.board_platform,
+             power_last_session_closed = excluded.power_last_session_closed,
+             storage_mounted = excluded.storage_mounted,
+             storage_readonly = excluded.storage_readonly,
+             lamp_send_ok = excluded.lamp_send_ok,
+             lamp_last_code = excluded.lamp_last_code,
+             lamp_effect = excluded.lamp_effect,
+             lamp_seq = excluded.lamp_seq,
+             lamp_lit = excluded.lamp_lit,
+             lamp_color = excluded.lamp_color,
+             screen_heartbeat_ok = excluded.screen_heartbeat_ok,
+             screen_last_ack_age_ms = excluded.screen_last_ack_age_ms,
+             screen_hb_missed = excluded.screen_hb_missed,
              last_seen = excluded.last_seen,
              state_version = excluded.state_version,
              task_state_version = MAX(excluded.task_state_version, device_status.task_state_version),
@@ -241,6 +302,22 @@ export class DeviceRepository {
           status.task_state,
           status.faults === null ? null : JSON.stringify(status.faults),
           status.storage_free_bytes,
+          status.storage_total_bytes,
+          status.board_mem_available_mb,
+          status.board_cpu_load_pct,
+          status.board_platform,
+          fromNullableBool(status.power_last_session_closed),
+          fromNullableBool(status.storage_mounted),
+          fromNullableBool(status.storage_readonly),
+          fromNullableBool(status.lamp_send_ok),
+          status.lamp_last_code,
+          status.lamp_effect,
+          status.lamp_seq,
+          fromNullableBool(status.lamp_lit),
+          status.lamp_color,
+          fromNullableBool(status.screen_heartbeat_ok),
+          status.screen_last_ack_age_ms,
+          status.screen_hb_missed,
           toIso(status.last_seen),
           status.state_version,
           status.task_state_version,

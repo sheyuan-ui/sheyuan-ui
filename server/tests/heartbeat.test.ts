@@ -224,6 +224,7 @@ describe("T05 设备注册与心跳", () => {
       assert.equal(status.data?.task_state, "recording");
       assert.equal(status.data?.task_state_version, 2);
       assert.equal(status.data?.storage_free_bytes, 1024);
+      assert.equal(status.data?.storage_total_bytes, 2048);
     } finally {
       await client.close();
     }
@@ -297,6 +298,7 @@ describe("T05 设备注册与心跳", () => {
       assert.equal(status.data?.model, "SY-Helmet Edge");
       assert.equal(status.data?.firmware_version, "v1.4.2");
       assert.deepEqual(status.data?.faults, null);
+      assert.equal(status.data?.storage_total_bytes, null);
     } finally {
       await client.close();
     }
@@ -317,6 +319,164 @@ describe("T05 设备注册与心跳", () => {
     const client = await connect(ctx, "edge-04");
     try {
       client.heartbeat({ state_version: 3, battery_pct: 120 });
+      const error = await client.waitFor((message) => message.type === "error");
+      assert.equal(error.code, "INVALID_ARGUMENT");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("剩余空间大于总容量：设备收到 INVALID_ARGUMENT", async () => {
+    const client = await connect(ctx, "edge-04");
+    try {
+      client.heartbeat({
+        state_version: 4,
+        storage_free_bytes: 4096,
+        storage_total_bytes: 2048,
+      });
+      const error = await client.waitFor((message) => message.type === "error");
+      assert.equal(error.code, "INVALID_ARGUMENT");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("设备侧必要信号：落库并随状态返回", async () => {
+    await registerDevice(ctx, "edge-signals");
+    const client = await connect(ctx, "edge-signals");
+    try {
+      client.heartbeat({
+        state_version: 1,
+        board_mem_available_mb: 5120,
+        board_cpu_load_pct: 38.5,
+        board_platform: "LubanCat5",
+        power_last_session_closed: true,
+        storage_mounted: true,
+        storage_readonly: false,
+        lamp_send_ok: true,
+        lamp_last_code: "GREEN_SLOW",
+        lamp_effect: "green_slow",
+        lamp_seq: 128,
+        lamp_lit: true,
+        lamp_color: "green",
+        screen_heartbeat_ok: true,
+        screen_last_ack_age_ms: 210,
+        screen_hb_missed: 0,
+      });
+      const repos = createRepositories(ctx.db);
+      await waitUntil(() => repos.devices.getStatus("edge-signals")?.state_version === 1);
+
+      const status = await call(ctx.baseUrl, "/api/devices/edge-signals/status");
+      assert.equal(status.data?.board_mem_available_mb, 5120);
+      assert.equal(status.data?.board_cpu_load_pct, 38.5);
+      assert.equal(status.data?.board_platform, "LubanCat5");
+      assert.equal(status.data?.power_last_session_closed, true);
+      assert.equal(status.data?.storage_mounted, true);
+      assert.equal(status.data?.storage_readonly, false);
+      assert.equal(status.data?.lamp_send_ok, true);
+      assert.equal(status.data?.lamp_last_code, "GREEN_SLOW");
+      assert.equal(status.data?.lamp_effect, "green_slow");
+      assert.equal(status.data?.lamp_seq, 128);
+      assert.equal(status.data?.lamp_lit, true);
+      assert.equal(status.data?.lamp_color, "green");
+      assert.equal(status.data?.screen_heartbeat_ok, true);
+      assert.equal(status.data?.screen_last_ack_age_ms, 210);
+      assert.equal(status.data?.screen_hb_missed, 0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("旧设备不发新字段：全部为 null", async () => {
+    await registerDevice(ctx, "edge-legacy");
+    const client = await connect(ctx, "edge-legacy");
+    try {
+      client.send({
+        type: "heartbeat",
+        battery_pct: 80,
+        wifi: { connected: true, ssid: "SY-FIELD-A", rssi_dbm: -52 },
+        cloud_reachable: false,
+        task_state: "idle",
+        storage_free_bytes: 1024,
+        state_version: 1,
+      });
+      const repos = createRepositories(ctx.db);
+      await waitUntil(() => repos.devices.getStatus("edge-legacy") !== null);
+
+      const status = await call(ctx.baseUrl, "/api/devices/edge-legacy/status");
+      assert.equal(status.data?.board_mem_available_mb, null);
+      assert.equal(status.data?.board_cpu_load_pct, null);
+      assert.equal(status.data?.board_platform, null);
+      assert.equal(status.data?.power_last_session_closed, null);
+      assert.equal(status.data?.storage_mounted, null);
+      assert.equal(status.data?.storage_readonly, null);
+      assert.equal(status.data?.lamp_send_ok, null);
+      assert.equal(status.data?.lamp_seq, null);
+      assert.equal(status.data?.screen_heartbeat_ok, null);
+      assert.equal(status.data?.screen_hb_missed, null);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("-10000 哨兵：按未提供处理，不当业务值落库", async () => {
+    await registerDevice(ctx, "edge-sentinel");
+    const client = await connect(ctx, "edge-sentinel");
+    try {
+      client.send({
+        type: "heartbeat",
+        battery_pct: -10000,
+        wifi: { connected: true, ssid: "SY-FIELD-A", rssi_dbm: -52 },
+        cloud_reachable: false,
+        task_state: "idle",
+        storage_free_bytes: 1024,
+        state_version: 1,
+        board_mem_available_mb: -10000,
+        board_cpu_load_pct: -10000,
+        board_platform: -10000,
+        power_last_session_closed: -10000,
+        lamp_color: -10000,
+        screen_hb_missed: -10000,
+      });
+      const repos = createRepositories(ctx.db);
+      await waitUntil(() => repos.devices.getStatus("edge-sentinel")?.state_version === 1);
+
+      const status = await call(ctx.baseUrl, "/api/devices/edge-sentinel/status");
+      assert.equal(status.data?.battery_pct, null);
+      assert.equal(status.data?.board_mem_available_mb, null);
+      assert.equal(status.data?.board_cpu_load_pct, null);
+      assert.equal(status.data?.board_platform, null);
+      assert.equal(status.data?.power_last_session_closed, null);
+      assert.equal(status.data?.lamp_color, null);
+      assert.equal(status.data?.screen_hb_missed, null);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("新字段类型非法：设备收到 INVALID_ARGUMENT", async () => {
+    const client = await connect(ctx, "edge-04");
+    try {
+      client.send({
+        type: "heartbeat",
+        wifi: { connected: true, ssid: null, rssi_dbm: null },
+        cloud_reachable: false,
+        task_state: "idle",
+        storage_free_bytes: 1024,
+        state_version: 9,
+        lamp_lit: "yes",
+      });
+      const error = await client.waitFor((message) => message.type === "error");
+      assert.equal(error.code, "INVALID_ARGUMENT");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("CPU 负载越界：设备收到 INVALID_ARGUMENT", async () => {
+    const client = await connect(ctx, "edge-04");
+    try {
+      client.heartbeat({ state_version: 10, board_cpu_load_pct: 120 });
       const error = await client.waitFor((message) => message.type === "error");
       assert.equal(error.code, "INVALID_ARGUMENT");
     } finally {

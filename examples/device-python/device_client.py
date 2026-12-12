@@ -30,6 +30,9 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake
 LOG = logging.getLogger("device-client")
 MAX_BYTES = 256 * 1024
 TERMINAL_SUMMARY_ERRORS = {"NOT_FOUND", "INVALID_ARGUMENT", "CONFLICT"}
+# 《设备接口必要定义》：设备无值时统一填 -10000，不论声明类型都不是业务值；
+# 服务端按“未提供”处理并存 NULL，不会拒绝心跳。
+NO_VALUE = -10000
 
 
 def iso_now() -> str:
@@ -221,9 +224,19 @@ class DeviceClient:
 
     async def heartbeat(self) -> None:
         # 示例没有真实电量和网络传感器。上线时请替换为设备实测值。
+        storage = shutil.disk_usage(Path.cwd())
         telemetry = {"battery_pct": None,
                      "wifi": {"connected": True, "ssid": None, "rssi_dbm": None},
-                     "cloud_reachable": False, "storage_free_bytes": shutil.disk_usage(Path.cwd()).free}
+                     "cloud_reachable": False, "storage_free_bytes": storage.free,
+                     "storage_total_bytes": storage.total,
+                     # 设备侧必要信号：示例无对应硬件，统一填 NO_VALUE。
+                     "board_mem_available_mb": NO_VALUE, "board_cpu_load_pct": NO_VALUE,
+                     "board_platform": NO_VALUE, "power_last_session_closed": NO_VALUE,
+                     "storage_mounted": NO_VALUE, "storage_readonly": NO_VALUE,
+                     "lamp_send_ok": NO_VALUE, "lamp_last_code": NO_VALUE, "lamp_effect": NO_VALUE,
+                     "lamp_seq": NO_VALUE, "lamp_lit": NO_VALUE, "lamp_color": NO_VALUE,
+                     "screen_heartbeat_ok": NO_VALUE, "screen_last_ack_age_ms": NO_VALUE,
+                     "screen_hb_missed": NO_VALUE}
         if telemetry != self.last_telemetry:
             self.last_telemetry = telemetry
             self.state_version += 1

@@ -112,6 +112,51 @@ describe("设备状态与配对", () => {
     assert.throws(() => repos.devices.upsertStatus({ ...mockDeviceStatus, battery_pct: 120 }), /CHECK/);
   });
 
+  test("存储总容量为 0 被数据库约束拦住", () => {
+    assert.throws(
+      () => repos.devices.upsertStatus({ ...mockDeviceStatus, storage_total_bytes: 0 }),
+      /CHECK/,
+    );
+  });
+
+  test("CPU 负载超出 0–100 被数据库约束拦住", () => {
+    assert.throws(
+      () => repos.devices.upsertStatus({ ...mockDeviceStatus, board_cpu_load_pct: 120 }),
+      /CHECK/,
+    );
+  });
+
+  test("设备侧必要信号为 null 时原样落库并读回", () => {
+    const status = {
+      ...mockDeviceStatus,
+      device_id: "edge-03",
+      state_version: 0,
+      board_mem_available_mb: null,
+      board_cpu_load_pct: null,
+      board_platform: null,
+      power_last_session_closed: null,
+      storage_mounted: null,
+      storage_readonly: null,
+      lamp_send_ok: null,
+      lamp_last_code: null,
+      lamp_effect: null,
+      lamp_seq: null,
+      lamp_lit: null,
+      lamp_color: null,
+      screen_heartbeat_ok: null,
+      screen_last_ack_age_ms: null,
+      screen_hb_missed: null,
+    };
+
+    assert.equal(repos.devices.upsertStatus(status), true);
+    const stored = repos.devices.getStatus("edge-03");
+    assert.equal(stored?.board_mem_available_mb, null);
+    assert.equal(stored?.board_platform, null);
+    assert.equal(stored?.power_last_session_closed, null);
+    assert.equal(stored?.lamp_lit, null);
+    assert.equal(stored?.screen_hb_missed, null);
+  });
+
   test("新设备心跳自动登记为待配对", () => {
     repos.devices.upsertStatus({ ...mockDeviceStatus, device_id: "edge-02", state_version: 0 });
     const device = repos.devices.getDevice("edge-02");

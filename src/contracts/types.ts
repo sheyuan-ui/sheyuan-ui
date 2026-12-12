@@ -49,6 +49,39 @@ export interface DeviceStatus {
    */
   faults: string[] | null;
   storage_free_bytes: number;
+  /** 剩余空间所属分区总容量；旧设备不传为 null */
+  storage_total_bytes: number | null;
+  /** 以下为设备侧必要信号；旧设备不传或传 -10000 哨兵时为 null */
+  /** 计算板可用内存（MB） */
+  board_mem_available_mb: number | null;
+  /** 计算板 CPU 负载（%） */
+  board_cpu_load_pct: number | null;
+  /** 计算板平台标识 */
+  board_platform: string | null;
+  /** 上次会话是否正常关闭 */
+  power_last_session_closed: boolean | null;
+  /** 存储分区是否已挂载 */
+  storage_mounted: boolean | null;
+  /** 存储分区是否只读 */
+  storage_readonly: boolean | null;
+  /** 状态灯：驱动发送是否成功 */
+  lamp_send_ok: boolean | null;
+  /** 状态灯：最近一次下发的灯效码 */
+  lamp_last_code: string | null;
+  /** 状态灯：当前灯效 */
+  lamp_effect: string | null;
+  /** 状态灯：下发序号 */
+  lamp_seq: number | null;
+  /** 状态灯：亮/灭（已下发目标，非物理点亮确认） */
+  lamp_lit: boolean | null;
+  /** 状态灯：灯色 */
+  lamp_color: string | null;
+  /** 小屏：最近一次心跳应答是否正常 */
+  screen_heartbeat_ok: boolean | null;
+  /** 小屏：距上次应答的毫秒数 */
+  screen_last_ack_age_ms: number | null;
+  /** 小屏：连续未应答次数 */
+  screen_hb_missed: number | null;
   /** 设备上报时刻（UTC），用于离线判定与旧帧标记 */
   last_seen: ISODateTime;
   /** 乐观锁版本，每次状态变更 +1 */
