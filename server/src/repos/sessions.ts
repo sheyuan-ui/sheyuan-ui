@@ -189,6 +189,18 @@ export class SessionRepository {
     return row ? toSession(row) : null;
   }
 
+  /** 该设备在该作业下最新一条会话，不论状态；用于评分补录（含 ended / aborted） */
+  findLatestByJobAndDevice(jobId: string, deviceId: string): Session | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM session
+         WHERE job_id = ? AND device_id = ?
+         ORDER BY started_at DESC, session_id DESC LIMIT 1`,
+      )
+      .get(jobId, deviceId) as unknown as SessionRow | undefined;
+    return row ? toSession(row) : null;
+  }
+
   countActiveByJob(jobId: string): number {
     return Number(
       this.db

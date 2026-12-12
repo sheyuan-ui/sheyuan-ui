@@ -39,9 +39,9 @@ npm run serve   # 默认 http://0.0.0.0:8080
 ```json
 {
   "code": "CONFLICT",
-  "message": "设备状态已变化，请刷新后重试",
+  "message": "设备任务状态已变化，请刷新后重试",
   "request_id": "9c0f2d1e-...",
-  "details": { "expected_state_version": "41", "current_state_version": "42" }
+  "details": { "expected_task_state_version": "6", "current_task_state_version": "7" }
 }
 ```
 
@@ -60,8 +60,10 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | GET | `/api/devices/{id}` | 单台设备总览；不存在 404 |
 | GET | `/api/devices/{id}/status` | 最新 `DeviceStatus`；设备存在但未上报 404 |
 | GET | `/api/devices/{id}/sessions?limit=` | 该设备会话，按开始时间倒序，`limit` 1–200，默认 50 |
-| POST | `/api/devices/pair-code` | 签发 4 位配对码，返回 `{ code, device_id, issued_at, expires_at }` |
-| POST | `/api/devices/pair` | 消费配对码，成功返回 `{ device_id, pair_status: "paired" }` |
+| GET | `/api/device-codes` | 设备码库，仅 `admin`；含 `code` / 绑定 `device_id` / 配对时间 |
+| POST | `/api/device-codes` | 登记设备码 `{ code }` 或直接绑定 `{ code, device_id }`，仅 `admin`，201 |
+| DELETE | `/api/device-codes/{code}` | 吊销设备码并断开绑定设备，仅 `admin`；不存在 404 |
+| POST | `/api/devices/pair` | 人工修复配对：按设备码重新绑定；未登记 404、未绑定 400、码不符 409 |
 | POST | `/api/devices/{id}/preview/offer` | 预览转发未接入（WEB-03/06），返回 502 `DEVICE_UNREACHABLE` |
 | GET | `/api/jobs` | 任务分页列表，支持场区/栋舍/批次/场景/状态/创建时间过滤 |
 | POST | `/api/jobs` | 创建任务，201 |
@@ -75,11 +77,9 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | GET | `/api/sessions/{id}/evaluation?version=` | 评估报告，默认最新版；无报告 404 |
 | PUT | `/api/sessions/{id}/evaluation` | 导入算法评分报告，追加版本并同步会话评分 |
 | POST | `/api/events/{id}/review` | 人工复核，只改 `review_*` 并留痕 |
-| POST | `/api/commands` | 下发指令，201；可带 `job_id` 关联任务；版本不一致 409 |
+| POST | `/api/commands` | 下发指令，201；可带 `job_id` 关联任务；`expected_task_state_version` 与设备当前任务态不一致 409 |
 | GET | `/api/commands` | 指令列表，按签发时间倒序；支持 `device_id` / `job_id` / `limit`（1–200） |
 | GET | `/api/commands/{id}` | 指令详情与执行结果 |
-| GET | `/api/devices/{id}/commands?wait=&limit=` | 设备长轮询领取待执行指令；设备令牌鉴权；`wait` 0–25 秒 |
-| POST | `/api/commands/{id}/result` | 设备回报执行结果（`completed` / `rejected` / `failed`）；设备令牌鉴权；重复回执幂等，终态冲突 409 |
 | POST | `/api/uploads` | 登记上传元数据，201；可带 `file_name` / `mime_type` |
 | GET | `/api/uploads/{id}` | 上传进度与状态 |
 | GET | `/api/uploads/{id}/content` | 附件原文；仅 `verified` / `archived` 可读，未校验 409 |
@@ -101,7 +101,7 @@ npm run serve   # 默认 http://0.0.0.0:8080
 ## 4. 写接口幂等
 
 除 GET 外所有**人账号**写接口（含分块与完成）必须携带 `Idempotency-Key`，否则 400 `INVALID_ARGUMENT`。
-设备侧接口（注册、心跳、指令回执）不要求该头，按 `device_id` 覆盖或 `command_id` 终态天然幂等。
+设备侧接口（注册、WebSocket 心跳与指令回执）不要求该头，按 `device_id` 覆盖或 `command_id` 终态天然幂等。
 
 - 同键 + 同请求 → 重放首次成功响应（状态码与 `data` 一致）；
 - 同键 + 不同请求 → 409 `CONFLICT`；
@@ -114,84 +114,30 @@ npm run serve   # 默认 http://0.0.0.0:8080
 分块请求的指纹由 `文件 ID + chunk_index + Content-Length` 组成；
 同一分块重传且长度一致时直接返回当前进度，不重复落盘。
 
-### 4.1 指令回执（设备侧）
+### 4.1 设备接入：`/device` WebSocket
 
-`POST /api/commands/{id}/result`，需 `X-Device-Token`（配置了设备令牌时）：
+设备的心跳、指令推送、指令回执与作业总分只走 `ws://<host>:8080/device`，HTTP 侧只保留注册 `POST /api/devices/register`。
+协议消息（`hello` / `hello_ok` / `heartbeat` / `command` / `command_result` / `summary` / `summary_ack` / `kick` / `error`）与字段定义见
+[`设备接入协议_WebSocket_v1.1.md`](../../设备接入协议_WebSocket_v1.1.md)。
 
-```json
-{
-  "device_id": "edge-01",
-  "state": "completed",
-  "code": null,
-  "message": null,
-  "finished_at": "2026-11-27T10:00:00Z"
-}
-```
-
-- `state` 只接受 `completed` / `rejected` / `failed`；`accepted` 由下发产生，`timeout` 只由服务端 sweeper 产生。
-- `device_id` 可省略；提供时必须等于指令归属设备，否则 400。
-- 重复同结果返回 200 与当前指令（幂等）；已进终态后再报不同结果返回 409，
-  `details` 含 `current_state` 与 `requested_state`。
-- 成功写入后推送 `command.result`；超过 `expires_at` 仍为 `accepted` 的指令由 sweeper 改判 `timeout` 并推送同一主题。
-
-### 4.2 设备取指令（长轮询）
-
-`GET /api/devices/{id}/commands?wait=25&limit=20`，需 `X-Device-Token`：
-
-- 返回该设备 `result_state = 'accepted'` 且 `expires_at > now` 的指令，按 `issued_at` 升序；`limit` 1–50，默认 20。
-- `wait` 为等待秒数，0–25，默认 0（立即返回）。等待期间有新指令立即返回，等满返回空数组。
-- 读接口幂等：领取不改变指令状态；同一指令可能被重复领到，设备按 `command_id` 去重。
-- 回执终态或已过期的指令不再返回；是否领取过不落库，超时仍由 sweeper 改判。
-- 唤醒为进程内实现，单实例有效；多实例部署需改为轮询或消息总线。
-
-```json
-{
-  "data": {
-    "server_time": "2026-11-28T02:10:00.000Z",
-    "commands": [
-      {
-        "command_id": "0b7f…",
-        "device_id": "helmet-01",
-        "session_id": null,
-        "job_id": "job-9c31…",
-        "expected_state_version": 12,
-        "action": "start_job",
-        "issued_at": "2026-11-28T02:10:00.000Z",
-        "expires_at": "2026-11-28T02:25:00.000Z",
-        "result": { "state": "accepted", "code": null, "message": null, "finished_at": null },
-        "job": {
-          "job_id": "job-9c31…",
-          "farm_name": "南场",
-          "house_name": "3 栋",
-          "batch_id": "B-2026-11",
-          "scenario": "broiler",
-          "owner_name": "李师傅",
-          "dispatched_at": "2026-11-28T02:10:00.000Z"
-        }
-      }
-    ]
-  },
-  "request_id": "…"
-}
-```
-
-- `job` 是取指令时现拼的快照，不落库；`job_id` 为空或任务已删除时为 `null`。
-- 快照字段取自 `job` 表已有列，`dispatched_at` 取指令 `issued_at`，不新增名称/日期字段。
-- `server_time` 供设备校时（会话 `clock_quality`）。
-- 浏览器打开 `GET /device` 即是手机设备模拟器，走同一套注册 → 心跳 → 取指令 → 回执。
+- 首条消息必须是 `hello`，携带 `device_id` 与 `device_code`；设备码未登记/已吊销回 `hello_err`（`UNAUTHORIZED`），绑定别的设备回 `FORBIDDEN`。
+- 心跳 `state_version` 抬升全量版本，`task_state_version` 只在 `task_state` 变化时抬升；`faults` 保存当前故障快照（字符串数组，未知码原样保留）。
+- 指令推送载荷含 `expected_task_state_version`；设备回执 `state` 只接受 `completed` / `rejected` / `failed`。
+- 同一设备只保留一条连接，新连接顶替旧连接并向旧连接发 `kick`。
+- 连接异常断开时，服务端立即把该设备进行中的会话按失败收口（`aborted`），任务随之完成；无宽限期、不补传离线数据。
+- `summary` 上报作业总分：按 `idempotency_key` 幂等，写入该设备在该作业下最新一条会话的评估记录（`ended` / `aborted` 均受理），回 `summary_ack`；同键同体重放首次回执。逐帧 `frame` 尚未接入。
+- 浏览器打开 `GET /device` 即是手机设备模拟器，走同一套 注册 → hello → 心跳 → 收指令 → 回执。
 
 ## 5. 关键校验
 
 | 场景 | 行为 |
 | --- | --- |
-| 指令 `expected_state_version` 与设备最新版本不一致 | 409，`details` 给出期望值与当前值 |
+| 指令 `expected_task_state_version` 与设备当前任务态不一致 | 409，`details` 给出期望值与当前值 |
 | 设备存在但从未上报状态 | 409，不能凭猜测的版本下发指令 |
-| 指令回执 `state` 为 `accepted` / `timeout` | 400 |
-| 指令回执 `device_id` 与指令归属不一致 | 400 |
-| 指令已终态，又回报不同结果 | 409，`details.current_state` |
+| 设备回执 `state` 为 `accepted` / `timeout` | 设备收到 `INVALID_ARGUMENT` 错误帧 |
+| 设备回执非本人指令 | 设备收到 `FORBIDDEN` 错误帧 |
+| 指令已终态，又回报不同结果 | 设备收到 `CONFLICT` 错误帧，`details.current_state` |
 | 下发指令引用不存在的 `job_id` | 404 |
-| 取指令 `wait` 超过 25 | 按 25 截断；非法值 400 |
-| 取指令设备不存在 | 404 |
 | 配对码不存在 | 400 `INVALID_ARGUMENT` |
 | 配对码过期 | 400 `INVALID_ARGUMENT` |
 | 配对码已使用 | 409 `CONFLICT` |
@@ -289,13 +235,21 @@ npm run serve   # 默认 http://0.0.0.0:8080
 | 请求 | 要求 |
 | --- | --- |
 | `POST /api/auth/login`、`POST /api/auth/refresh` | 公开 |
-| `POST /api/devices/register`、`POST /api/devices/{id}/heartbeat`、`GET /api/devices/{id}/commands`、`POST /api/commands/{id}/result` | 设备令牌 `X-Device-Token` |
-| `GET /api/audit`、`GET/POST/PATCH/DELETE /api/users*` | `admin` |
+| `POST /api/devices/register` | 设备码 `X-Device-Code`（管理员登记，一台一个；未登记 401，绑定别的设备 403） |
+| `WS /device`（hello / 心跳 / 指令回执） | 设备码随 `hello` 报文提交（与注册同一套登记与绑定校验） |
+| `GET /api/audit`、`GET/POST/PATCH/DELETE /api/users*`、`GET/POST/DELETE /api/device-codes*` | `admin` |
 | 其余 `GET /api/*` | `viewer` |
 | 其余写方法（`POST/PUT/PATCH/DELETE /api/*`） | `operator` |
 
 开关：`requireAuth`（CLI 由 `HELMET_HUB_AUTH=off` 关闭）。关闭时保持免登录演示路径；
 开启时未认证统一 401，角色不足 403，并写审计。
+
+**设备码**：`device_code` 表（迁移 0006）一台一个，只由管理员维护，等同设备密码。
+推荐格式 `SYH-XXXX`（前缀 `SYH` + 4 位 Crockford Base32 随机字符，去掉 I/L/O/U），
+登记校验为「≥6 位、仅大写字母/数字/连字符、首字符为字母或数字」；比较时大小写不敏感、连字符不可省。
+S1 注册时按码绑定并**自动配对**（首次注册即返回 `paired`）；码已被其他设备占用 403。
+`GET /api/devices` 与详情**不再返回** `device_code`，码只经 `/api/device-codes` 给管理员；
+移除码即吊销：该设备下次任何设备请求均 401。设备码只应通过 HTTPS 或可信内网传输。
 
 **认证事件审计**（`audit_log.action`）：`auth.login`、`auth.login_failed`、`auth.login_rejected`、
 `auth.refresh`、`auth.refresh_reuse`、`auth.logout`、`auth.unauthenticated`、`auth.forbidden`。

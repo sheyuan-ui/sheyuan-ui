@@ -7,12 +7,9 @@ const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 const DEVICE_ROUTES: ReadonlyArray<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/api\/devices\/register$/ },
-  { method: "POST", pattern: /^\/api\/devices\/[^/]+\/heartbeat$/ },
-  { method: "GET", pattern: /^\/api\/devices\/[^/]+\/commands$/ },
-  { method: "POST", pattern: /^\/api\/commands\/[^/]+\/result$/ },
 ];
 
-/** 设备侧接口：由设备令牌鉴权，不参与人账号角色矩阵 */
+/** 设备侧接口：由设备码鉴权，不参与人账号角色矩阵；心跳与指令走 /device 长连接 */
 export function isDeviceRoute(method: string, pathname: string): boolean {
   const upper = method.toUpperCase();
   return DEVICE_ROUTES.some((route) => route.method === upper && route.pattern.test(pathname));
@@ -21,8 +18,8 @@ export function isDeviceRoute(method: string, pathname: string): boolean {
 /**
  * 三角色矩阵（集中一处，避免每个路由各写一份）：
  * - 登录 / 刷新：公开；
- * - 设备注册 / 心跳 / 指令回执：设备令牌；
- * - 审计查询：admin；
+ * - 设备注册：设备码；心跳、取指令、回执走 /device 长连接，不经 HTTP；
+ * - 审计查询、设备码库：admin；
  * - 其余读写：GET 需 viewer，写操作需 operator；admin 自动满足。
  */
 export function requiredPolicy(method: string, pathname: string): Policy {
@@ -30,6 +27,10 @@ export function requiredPolicy(method: string, pathname: string): Policy {
   if (isDeviceRoute(method, pathname)) return "device";
   if (!pathname.startsWith("/api/")) return "public";
   if (pathname === "/api/audit") return "admin";
+  // 设备码是设备钥匙：登记、查看与吊销只归管理员
+  if (pathname === "/api/device-codes" || pathname.startsWith("/api/device-codes/")) {
+    return "admin";
+  }
   // 账号开设、停用、改密与删除都只归管理员
   if (pathname === "/api/users" || pathname.startsWith("/api/users/")) return "admin";
   return WRITE_METHODS.has(method.toUpperCase()) ? "operator" : "viewer";
@@ -39,7 +40,7 @@ export function requiredPolicy(method: string, pathname: string): Policy {
 export function enforcePolicy(policy: Policy, actor: AuthUser | null): void {
   if (policy === "public") return;
   if (policy === "device") {
-    throw new HttpError("INTERNAL", "设备接口由设备令牌鉴权，不进入角色矩阵");
+    throw new HttpError("INTERNAL", "设备接口由设备码鉴权，不进入角色矩阵");
   }
   if (actor === null) throw new HttpError("UNAUTHORIZED");
   if (!satisfies(actor.role, policy)) {

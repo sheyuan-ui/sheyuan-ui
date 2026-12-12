@@ -4,6 +4,7 @@
 > 依据：T02 数据契约（`src/contracts/types.ts` / `api.ts` / `errors.ts` / `schema.ts`）
 > 维护：黄庆宣　　版本：v1.0　　日期：2026-11-26
 > 设备侧协议（RTSP、命令应答、串口）见方明《设备接口定义》，本文档不重复定义。
+> 设备长连接（心跳、指令推送、回执）见《设备接入协议_WebSocket_v1.1.md》；本文只保留设备 HTTP 注册。
 
 ---
 
@@ -14,7 +15,7 @@
 | 本文档定义 | Pad 浏览器与现场管理服务之间的 HTTP 与 WebSocket 接口 |
 | 不包含 | 设备内部协议、RTSP 拉流参数、云端存储对接细节 |
 | 字段权威来源 | `src/contracts/types.ts`；文档与代码冲突时以代码为准 |
-| 设备侧接口 | 设备注册与心跳同样由本服务提供，见第 8 节（需方明按此实现上报） |
+| 设备侧接口 | 设备注册由本服务提供（HTTP）；心跳、指令与回执走 `/device` 长连接，见第 8 节与《设备接入协议_WebSocket_v1.1.md》 |
 
 ---
 
@@ -44,7 +45,7 @@ ws://<现场机器 IP>:8080/ws
 | 头 | 必填 | 用途 |
 | --- | --- | --- |
 | `Authorization: Bearer <access_token>` | 人账号接口必填 | 身份认证 |
-| `X-Device-Token: <token>` | 设备注册/心跳必填 | 设备认证，不与人账号混用 |
+| `X-Device-Code: <code>` | 设备接口必填 | 设备认证：一台一个，管理员登记；未登记 401，绑定别的设备 403，不与人账号混用 |
 | `Idempotency-Key` | 写接口建议填 | 幂等，重试不产生重复任务或指令 |
 | `X-Request-Id` | 可选 | 链路追踪；不传则服务端生成并回显 |
 
@@ -63,7 +64,7 @@ ws://<现场机器 IP>:8080/ws
   "code": "CONFLICT",
   "message": "设备状态已变化，请刷新后重试",
   "request_id": "9c0f2d1e-...",
-  "details": { "expected_state_version": "41", "current_state_version": "42" }
+  "details": { "expected_task_state_version": "6", "current_task_state_version": "7" }
 }
 ```
 
@@ -117,17 +118,17 @@ ws://<现场机器 IP>:8080/ws
 | 角色 | 等级 | 能力 |
 | --- | --- | --- |
 | viewer | 1 | 所有 GET 查询 |
-| operator | 2 | viewer 全部 + 写操作（建任务、下发指令、复核、上传、配对） |
-| admin | 3 | operator 全部 + 审计查询 |
+| operator | 2 | viewer 全部 + 写操作（建任务、下发指令、复核、上传、人工修复配对） |
+| admin | 3 | operator 全部 + 审计查询 + 设备码库 |
 
-- GET 需 viewer；POST/PUT/PATCH/DELETE 需 operator；`/api/audit` 仅 admin
+- GET 需 viewer；POST/PUT/PATCH/DELETE 需 operator；`/api/audit` 与 `/api/device-codes*` 仅 admin
 - 高等级自动满足低等级
 - 未带令牌 401；等级不足 403，`details` 带 `required_role`、`current_role`
 - 本地演示可设 `HELMET_HUB_AUTH=off` 关闭强制鉴权（正式环境必须开启）
 
 ### 3.3 设备认证
 
-设备注册与心跳只校验 `X-Device-Token`，不进入人账号角色矩阵。未配置 `HELMET_HUB_DEVICE_TOKEN` 时放行并告警一次，仅限联调。
+设备接口只校验设备码，不进入人账号角色矩阵：注册走 HTTP（`X-Device-Code` 头），心跳、指令推送与回执走 `/device` 长连接（`hello.device_code` 报文）。设备码一台一个，由管理员在 `/api/device-codes` 登记；未登记 401 / `hello_err`，绑定别的设备 403 / `FORBIDDEN`。设备首次带码注册即自动绑定并配对；移除设备码即吊销，旧连接被踢、设备后续请求 401。设备码等同密码，只应通过 HTTPS/`wss://` 或可信内网传输。
 
 ---
 
@@ -144,19 +145,21 @@ ws://<现场机器 IP>:8080/ws
 | firmware_version | string | 固件版本 |
 | battery_pct | number \| null | 0–100，不可读为 `null` |
 | wifi | object | `connected`、`ssid`、`rssi_dbm`（可 null） |
-| hub_reachable | boolean | 设备自报能否访问管理服务 |
+| hub_reachable | boolean | 已废弃：长连接可维持即视为可达，服务端一律存 `true`，不再参与故障判定 |
 | cloud_reachable | boolean | 设备自报能否访问云端 |
 | task_state | enum | idle / starting / recording / paused / stopping / error |
+| faults | string[] \| null | 当前故障快照；`[]` 无故障，`null` 未上报/未知；未知码原样保留；阻断/非阻断见 T16 §3.2.1 |
 | storage_free_bytes | number | 剩余存储（字节） |
 | last_seen | ISO | 设备上报时刻 |
-| state_version | number | 乐观锁版本，每次变更 +1 |
+| state_version | number | 任意状态变化的版本，用于心跳去重 |
+| task_state_version | number | 仅 `task_state` 变化时 +1，指令冲突校验依据 |
 
 ### 4.2 DeviceRuntimeView（四态派生，不入库）
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | state | enum | running / online / offline / fault |
-| reason | enum | task_active / idle / heartbeat_timeout / never_seen / device_error / hub_unreachable |
+| reason | enum | task_active / idle / heartbeat_timeout / never_seen / device_error / hub_unreachable（保留枚举，WS 模式下不再产生） |
 | online | boolean | 服务端是否收到有效心跳 |
 | last_seen | ISO \| null | 最后一次心跳时刻（服务端时钟） |
 | offline_since | ISO \| null | 本次离线起点 |
@@ -187,7 +190,7 @@ ws://<现场机器 IP>:8080/ws
 | Job | job_id、farm_id、house_id、scenario、batch_id、owner_name、location、attachment_ids、status、remark、created_at |
 | Session | session_id、job_id、device_id、operator_id、started_at、ended_at、status、clock_quality、clock_offset_ms、score |
 | Event | event_id、session_id、time{device_monotonic_ms, utc}、action、confidence、rule_id、evaluability、clip{start_ms,end_ms}、review |
-| Command | command_id、device_id、session_id、job_id、expected_state_version、action、issued_at、expires_at、result{state,code,message,finished_at} |
+| Command | command_id、device_id、session_id、job_id、expected_task_state_version、expected_state_version、action、issued_at、expires_at、result{state,code,message,finished_at} |
 | Upload | file_id、owner_id、job_id、session_id、kind、size_bytes、sha256、progress、status、cloud_receipt、attempts、last_error |
 | EvaluationReport | task_id、scene、total_score、score_status、operations[]、score_version、received_at |
 
@@ -248,10 +251,11 @@ ws://<现场机器 IP>:8080/ws
 | GET | `/api/devices/:id` | viewer | — | DeviceSummary |
 | GET | `/api/devices/:id/status` | viewer | — | DeviceStatus 原始快照 |
 | GET | `/api/devices/:id/sessions?limit=` | viewer | limit 1–200 | Session[] |
-| POST | `/api/devices/register` | X-Device-Token | device_id、model、firmware_version、alias? | 201 首次 / 200 重复；返回 server_time、heartbeat_interval_ms、offline_timeout_ms |
-| POST | `/api/devices/:id/heartbeat` | X-Device-Token | 见 8.2 | accepted、state_version、task_state、server_time、策略 |
-| POST | `/api/devices/pair-code` | operator | device_id、code?、ttl_ms? | 配对码、issued_at、expires_at |
-| POST | `/api/devices/pair` | operator | code、ip_address? | device_id、pair_status |
+| POST | `/api/devices/register` | X-Device-Code | device_id、model、firmware_version、alias? | 201 首次 / 200 重复；按码自动绑定并配对；返回 server_time、heartbeat_interval_ms、offline_timeout_ms |
+| GET | `/api/device-codes` | admin | — | 设备码库（code、device_id、paired_at 等） |
+| POST | `/api/device-codes` | admin | code、device_id? | 201 登记（可只登记不绑定） |
+| DELETE | `/api/device-codes/:code` | admin | — | 吊销并断开绑定设备；不存在 404 |
+| POST | `/api/devices/pair` | operator | device_code、device_id?、ip_address? | 人工修复配对；未登记 404、未绑定 400、码不符 409 |
 | POST | `/api/devices/:id/preview/offer` | operator | SDP offer（T10 定义） | 当前返回 502 DEVICE_UNREACHABLE |
 
 ### 5.2 任务
@@ -280,13 +284,12 @@ ws://<现场机器 IP>:8080/ws
 
 | 方法 | 路径 | 权限 | 请求 | 响应 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/commands` | operator | device_id、action、expected_state_version、session_id?、job_id?、ttl_ms? | 201 Command |
+| POST | `/api/commands` | operator | device_id、action、expected_task_state_version、expected_state_version?、session_id?、job_id?、ttl_ms? | 201 Command |
 | GET | `/api/commands/:id` | viewer | — | Command |
-| GET | `/api/devices/:id/commands` | device | wait?（0–25 秒）、limit?（1–50） | `{ server_time, commands }`，每条含 `job` 快照或 null |
 
 `action`：start_job / pause_job / resume_job / end_job / snapshot / sync_time / reboot。
-`expected_state_version` 与设备当前版本不一致返回 409（`details` 带双方版本）；`ttl_ms` 默认 10000。
-`job_id` 可空，引用不存在的任务返回 404。取指令为长轮询，读接口幂等，设备按 `command_id` 去重。
+`expected_task_state_version` 与设备当前任务状态版本不一致返回 409（`details` 带 `current_task_state_version`）；`expected_state_version` 仅记录诊断，不参与校验。`ttl_ms` 默认 10000（`start_job` 60000）。
+`job_id` 可空，引用不存在的任务返回 404。指令经 `/device` 长连接推送，设备按 `command_id` 去重。
 
 ### 5.5 上传
 
@@ -336,6 +339,8 @@ ws://<现场机器 IP>:8080/ws
 
 ## 7. WebSocket
 
+与网页共用 8080，按路径分流：网页 `ws://<host>:8080/ws`，设备 `ws://<host>:8080/device`（设备通道的消息格式见《设备接入协议_WebSocket_v1.1.md》，此处不重复）。
+
 ### 7.1 连接
 
 ```
@@ -355,7 +360,7 @@ ws://<host>:8080/ws?topics=device.status,upload.progress
 | `device.status` | 已实现 | device_id、online、last_seen、state、state_reason、task_state?、offline_since? |
 | `upload.progress` | 已实现 | 完整 Upload 对象 |
 | `device.events` | 预留（T10/T11） | 待定义 |
-| `command.result` | 预留（T15） | 待定义 |
+| `command.result` | 已实现 | command_id、state、code、message、finished_at |
 
 ### 7.3 客户端要求
 
@@ -367,11 +372,11 @@ ws://<host>:8080/ws?topics=device.status,upload.progress
 
 ## 8. 设备侧接口（需方明实现）
 
-以下两个接口由本服务提供，设备按此上报；字段命名与我们保持一致，差异在接入层适配。
+HTTP 只剩注册一个接口；心跳、指令推送与回执统一走 `/device` 长连接，消息格式见《设备接入协议_WebSocket_v1.1.md》，本文不重复。
 
 ### 8.1 注册
 
-`POST /api/devices/register`，请求头 `X-Device-Token`。
+`POST /api/devices/register`，请求头 `X-Device-Code`（管理员预先登记的该设备码）。
 
 ```json
 {
@@ -382,28 +387,31 @@ ws://<host>:8080/ws?topics=device.status,upload.progress
 }
 ```
 
-首次返回 201，重复返回 200（保留已配对状态与别名）。响应含 `heartbeat_interval_ms`（默认 5000）与 `offline_timeout_ms`（默认 15000），设备应按此节奏心跳。
+首次返回 201，重复返回 200（保留已配对状态与别名）。**注册即配对**：码未绑定时自动绑定到上报的 `device_id` 并返回 `pair_status: "paired"`；码未登记 401，码已绑定别的设备 403。响应含 `heartbeat_interval_ms`（默认 1000）与 `offline_timeout_ms`（默认 15000），设备建连后按此节奏发心跳。
 
 ### 8.2 心跳
 
-`POST /api/devices/:id/heartbeat`，请求头 `X-Device-Token`。
+心跳不再走 HTTP。设备建 `/device` 长连接并在 5 秒内发 `hello`，收到 `hello_ok` 后按 `heartbeat_interval_ms` 发送 `heartbeat`。
 
 ```json
 {
+  "type": "heartbeat",
   "battery_pct": null,
   "wifi": { "connected": true, "ssid": "SY-FIELD-A", "rssi_dbm": -52 },
-  "hub_reachable": true,
   "cloud_reachable": false,
   "task_state": "recording",
   "storage_free_bytes": 31204147200,
   "state_version": 42,
+  "task_state_version": 7,
   "last_seen": "2026-11-26T09:27:14.298Z"
 }
 ```
 
-- `state_version` 小于服务端已存版本的视为陈旧数据，不覆盖，响应 `accepted: false`
+- `state_version` 小于服务端已存版本的视为陈旧数据，忽略不报错；`task_state_version` 只在 `task_state` 变化时递增
 - 电量不可读时传 `null`，不要传 0
-- 未注册设备直接心跳会自动建档为待配对
+- `hub_reachable` 已废弃，可继续发送但值被忽略
+- 长连接异常断开或超过 `offline_timeout_ms` 无心跳即判离线；作业中掉线按会话 `aborted` 收口，不补传
+- 完整字段、鉴权与错误码见《设备接入协议_WebSocket_v1.1.md》
 
 ### 8.3 待方明确认
 

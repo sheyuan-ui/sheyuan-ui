@@ -38,7 +38,6 @@ const app = createHelmetServer({
   // 现场默认开启三角色鉴权；本地免登录联调可设 HELMET_HUB_AUTH=off
   requireAuth: process.env.HELMET_HUB_AUTH !== "off",
   jwtSecret: process.env.HELMET_HUB_JWT_SECRET,
-  deviceToken: process.env.HELMET_HUB_DEVICE_TOKEN,
   heartbeatIntervalMs: intEnv("HELMET_HUB_HEARTBEAT_INTERVAL_MS"),
   offlineTimeoutMs: intEnv("HELMET_HUB_OFFLINE_TIMEOUT_MS"),
   sessionOfflineGraceMs: intEnv("HELMET_HUB_SESSION_OFFLINE_GRACE_MS"),

@@ -17,9 +17,11 @@ export const mockDeviceStatus: DeviceStatus = {
   hub_reachable: true,
   cloud_reachable: false,
   task_state: "recording",
+  faults: [],
   storage_free_bytes: 31_204_147_200,
   last_seen: "2026-11-18T10:31:07Z",
   state_version: 42,
+  task_state_version: 7,
 };
 
 export const mockJob: Job = {
@@ -92,6 +94,7 @@ export const mockCommand: Command = {
   session_id: "sess-20261118-0007",
   job_id: "job-20261118-001",
   expected_state_version: 42,
+  expected_task_state_version: 7,
   action: "pause_job",
   issued_at: "2026-11-18T10:31:02Z",
   expires_at: "2026-11-18T10:31:12Z",

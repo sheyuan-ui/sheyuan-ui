@@ -61,9 +61,11 @@ interface StatusRow {
   hub_reachable: number;
   cloud_reachable: number;
   task_state: DeviceTaskState;
+  faults: string | null;
   storage_free_bytes: number;
   last_seen: string;
   state_version: number;
+  task_state_version: number;
 }
 
 function toDevice(row: DeviceRow): DeviceRecord {
@@ -93,9 +95,11 @@ function toStatus(row: StatusRow): DeviceStatus {
     hub_reachable: row.hub_reachable === 1,
     cloud_reachable: row.cloud_reachable === 1,
     task_state: row.task_state,
+    faults: row.faults === null ? null : (JSON.parse(row.faults) as string[]),
     storage_free_bytes: row.storage_free_bytes,
     last_seen: row.last_seen,
     state_version: row.state_version,
+    task_state_version: row.task_state_version,
   };
 }
 
@@ -203,9 +207,9 @@ export class DeviceRepository {
           `INSERT INTO device_status (
              device_id, model, firmware_version, battery_pct,
              wifi_connected, wifi_ssid, wifi_rssi_dbm,
-             hub_reachable, cloud_reachable, task_state,
-             storage_free_bytes, last_seen, state_version, received_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             hub_reachable, cloud_reachable, task_state, faults,
+             storage_free_bytes, last_seen, state_version, task_state_version, received_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (device_id) DO UPDATE SET
              model = excluded.model,
              firmware_version = excluded.firmware_version,
@@ -216,9 +220,11 @@ export class DeviceRepository {
              hub_reachable = excluded.hub_reachable,
              cloud_reachable = excluded.cloud_reachable,
              task_state = excluded.task_state,
+             faults = excluded.faults,
              storage_free_bytes = excluded.storage_free_bytes,
              last_seen = excluded.last_seen,
              state_version = excluded.state_version,
+             task_state_version = MAX(excluded.task_state_version, device_status.task_state_version),
              received_at = excluded.received_at
            WHERE excluded.state_version >= device_status.state_version`,
         )
@@ -233,9 +239,11 @@ export class DeviceRepository {
           status.hub_reachable ? 1 : 0,
           status.cloud_reachable ? 1 : 0,
           status.task_state,
+          status.faults === null ? null : JSON.stringify(status.faults),
           status.storage_free_bytes,
           toIso(status.last_seen),
           status.state_version,
+          status.task_state_version,
           now,
         ).changes;
 
@@ -314,9 +322,20 @@ export class DeviceRepository {
     });
   }
 
+  /** 设备鉴权：按码取库内条目；未登记返回 null。 */
+  findDeviceCode(code: string): { code: string; device_id: string | null } | null {
+    const normalized = normalizeDeviceCode(code);
+    const row = this.db
+      .prepare("SELECT code, device_id FROM device_code WHERE code = ?")
+      .get(normalized) as unknown as
+      | { code: string; device_id: string | null }
+      | undefined;
+    return row ?? null;
+  }
+
   /**
-   * 扫到设备码后按库配对：码必须在库中；未绑定设备时用扫码结果绑定。
-   * 设备码是持久身份，重复配对直接返回成功。
+   * 设备注册时按码配对：码必须在库中；未绑定设备时用注册上报的设备号绑定。
+   * 设备码是持久身份，重复注册直接返回成功。
    */
   pairByDeviceCode(
     code: string,

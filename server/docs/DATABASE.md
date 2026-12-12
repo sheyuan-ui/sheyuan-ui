@@ -61,9 +61,11 @@ erDiagram
 | `wifi.connected/ssid/rssi_dbm` | `wifi_connected` / `wifi_ssid` / `wifi_rssi_dbm` |
 | `hub_reachable`、`cloud_reachable` | 0/1 |
 | `task_state` | 六值枚举 |
+| `faults` | JSON 字符串数组（`TEXT`，可空）；`NULL` = 未上报/未知，`'[]'` = 明确无故障；未知码原样保留 |
 | `storage_free_bytes` | ≥ 0 |
 | `last_seen` | 设备上报时刻（UTC ISO） |
-| `state_version` | 乐观锁版本，较小值写入被丢弃 |
+| `state_version` | 全量状态版本，较小值写入被丢弃 |
+| `task_state_version` | 任务状态版本，只在 `task_state` 变化时 +1；指令下发的前置条件 |
 
 内部列 `received_at` 记录管理服务收到时刻；离线判定用 `last_seen` 与心跳阈值计算，不落库布尔值。
 
@@ -92,7 +94,8 @@ erDiagram
 ### 3.5 指令
 
 `command` 展开 `result`，`job_id` 可空（`snapshot` / `sync_time` / `reboot` 不属于任务），
-外键 `ON DELETE SET NULL`；任务名与作业日期不落库，取指令时现拼快照。
+外键 `ON DELETE SET NULL`；任务名与作业日期不落库，推送指令时现拼快照。
+`expected_state_version` 仅诊断记录；版本前置条件是 `expected_task_state_version`（见 §14）。
 状态迁移只允许从 `accepted` 进入终态
 （`completed` / `rejected` / `timeout` / `failed`）；重复回执返回当前值。
 `expireOverdue()` 把已过 `expires_at` 的 `accepted` 改判 `timeout`，
@@ -237,8 +240,8 @@ erDiagram
 - **双写分工**：心跳把设备上报快照写 `device_status`（按 `state_version` 丢弃陈旧值），把「服务端最近一次收到心跳」写 `device_presence`。在线/离线不混进设备上报字段。
 - **超时判定**：`OfflineSweeper` 每 5 秒扫描 `online = 1 AND last_seen < now - offlineTimeout`（默认 15 秒），命中即置离线并向 `device.status` 推送 `{ device_id, online: false, last_seen, offline_since }`；心跳恢复时推送 `online: true`。只在状态翻转时推送，不随每条心跳发消息。
 - **四态归属**：运行中 / 在线 / 离线 / 故障的派生与展示归 T07，本层只提供在场状态。
-- **接口**：`POST /api/devices/register`、`POST /api/devices/{id}/heartbeat`，走设备令牌策略（请求头 `X-Device-Token`，环境变量 `HELMET_HUB_DEVICE_TOKEN`），不进入人账号角色矩阵；未配置令牌时接口放行并只告警一次，便于本地联调。
-- **策略下发**：注册与心跳响应返回 `heartbeat_interval_ms` / `offline_timeout_ms`；可用 `HELMET_HUB_HEARTBEAT_INTERVAL_MS` / `HELMET_HUB_OFFLINE_TIMEOUT_MS` 覆盖。
+- **接口**：注册走 HTTP `POST /api/devices/register`；心跳走 `ws://…:8080/device` 长连接（`hello` 鉴权后发 `heartbeat`）。设备码由管理员登记在 `device_code` 表（见 §13），不进入人账号角色矩阵；码缺失/未登记/已吊销 → 注册 401、握手 `hello_err`（`UNAUTHORIZED`），码绑定别的设备 → 403 / `FORBIDDEN`。原 `POST /api/devices/{id}/heartbeat` 已删除。
+- **策略下发**：注册响应与 `hello_ok` 返回 `heartbeat_interval_ms` / `offline_timeout_ms`；可用 `HELMET_HUB_HEARTBEAT_INTERVAL_MS` / `HELMET_HUB_OFFLINE_TIMEOUT_MS` 覆盖。
 - **陈旧上报**：不写 `device_status`，但仍刷新在场状态——设备是活着的，只是快照过期。
 
 ## 12. 评估报告（新增，`0005_evaluation.sql`）
@@ -255,3 +258,28 @@ erDiagram
 - **状态映射**：`scored` + 会话运行中 → `provisional`，已结束 → `final`；`insufficient_data` / `scoring_not_defined` → `unavailable` 且 `score_value = null`。报文三值原样保留在报告表，供界面区分“计分未定义”和“数据不足”。
 - **未覆盖字段**：`rule_version` / `model_version` / `valid_event_count` / `coverage` 报文未提供，导入时沿用会话现值，不用 0 覆盖。
 - **只增不改**：`0001`–`0004` 校验和不变。
+
+## 13. 设备码（新增，`0006_device_code.sql`）
+
+设备码是设备钥匙：一台设备一个，由管理员在「设置」登记、查询与吊销；设备接口按码鉴权（`X-Device-Code`），取代已移除的部署级共用令牌。
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `code` | TEXT PK | 设备码，登记时去空格转大写；至少 6 位，仅字母、数字与连字符；推荐 `SYH-XXXX`（`SYH` + 4 位 Crockford Base32 随机字符） |
+| `device_id` | TEXT UNIQUE NULL → `device(device_id)` | 绑定设备；登记时可不绑定；设备删除时置 `NULL`（`ON DELETE SET NULL`） |
+| `created_at` | TEXT | 登记时刻 |
+| `paired_at` | TEXT | 首次按码完成配对的时刻；重复配对不覆盖 |
+
+- **注册即配对**：S1 带码注册时若码未绑定，则绑定到上报的 `device_id` 并置 `paired_at`、把设备置 `paired`；码已绑定别的设备 403；码未登记 401。
+- **鉴权顺序**：`POST /api/devices/register` 先按 `code` 查表（查不到 401），再校验「码绑定设备 == 请求设备」（不符 403）。设备长连接在 `hello` 报文里提交设备码，校验规则相同；码未绑定设备时首次 hello 自动绑定。
+- **吊销**：删除设备码即同时断开绑定设备（`pair_status → unpaired`），设备后续 HTTP 请求 401、在线长连接收到 `kick` 并断开。
+- **不外泄**：`GET /api/devices` / 详情不再返回设备码；`/api/device-codes*` 仅 `admin` 可读写，前端默认掩码显示。
+- **安全**：设备码等同密码，只应经 HTTPS 或可信内网传输，不写日志。
+- **只增不改**：`0001`–`0005` 校验和不变。
+
+## 14. 任务状态版本（新增，`0010_task_state_version.sql`）
+
+- `device_status` 增 `task_state_version`：只在设备 `task_state` 变化时 +1，电量/网络等全量变化不影响；迁移时以 `state_version` 回填。
+- `command` 增 `expected_task_state_version`（可空）：创建指令时只校验此值；`expected_state_version` 降级为诊断记录，不参与校验。
+- 期望任务版本为 `NULL` 时不做版本校验（兼容不带该字段的调用方）。
+- **只增不改**：`0001`–`0009` 校验和不变。

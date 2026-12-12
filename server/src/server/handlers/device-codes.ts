@@ -51,6 +51,8 @@ export function registerDeviceCodeRoutes(router: Router): void {
       target_type: "device_code",
       target_id: removed.code,
     });
+    // 吊销钥匙：该设备若在线，先发 kick 再断开
+    if (removed.device_id !== null) ctx.hub.kickDevice(removed.device_id);
     return { status: 200, data: removed };
   });
 }

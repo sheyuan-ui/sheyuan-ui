@@ -15,12 +15,17 @@ export type { DeviceRuntimeState, DeviceStateReason, DeviceRuntimeView };
  * 推导优先级：离线 > 故障 > 运行中 > 在线。
  * - 离线：服务端没收到心跳，设备最后状态不再可信
  * - 故障：设备上报 error，或自报连不上管理服务
- * - 运行中：设备处于启动/录制/暂停/停止过程中
- * - 在线：设备在线且空闲
+ * - 运行中：设备处于启动/录制/暂停/停止过程中，且服务端确有进行中的任务
+ * - 在线：设备在线且空闲（含设备自报录制但服务端已无任务的残留状态）
  */
 export function deriveDeviceState(input: {
   status: DeviceStatus | null;
   presence: PresenceRecord | null;
+  /**
+   * 服务端视角是否存在该设备的进行中任务（开放的 job 且已下发 start_job）。
+   * 缺省视为有任务；调用方应按任务数据传入，避免设备自报录制、任务已收口时仍显示运行中。
+   */
+  taskActive?: boolean;
   now?: string;
 }): DeviceRuntimeView {
   const { status, presence } = input;
@@ -82,7 +87,7 @@ export function deriveDeviceState(input: {
     };
   }
 
-  if (status.task_state !== "idle") {
+  if (status.task_state !== "idle" && input.taskActive !== false) {
     return {
       state: "running",
       reason: "task_active",

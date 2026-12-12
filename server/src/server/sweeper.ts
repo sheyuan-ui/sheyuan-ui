@@ -10,7 +10,7 @@ import {
 } from "./session-derive.ts";
 
 /** 建议设备每 5 秒心跳一次；离线阈值留出 3 个周期，容忍偶发丢包。 */
-export const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 1_000;
 export const DEFAULT_OFFLINE_TIMEOUT_MS = 15_000;
 
 export interface OfflineEvent {
@@ -26,7 +26,7 @@ export interface OfflineEvent {
 export interface OfflineSweeperOptions {
   heartbeatIntervalMs?: number;
   offlineTimeoutMs?: number;
-  /** 设备离线多久后结束其进行中会话，默认 5 分钟 */
+  /** 设备离线多久后结束其进行中会话，默认 0（掉线即收口） */
   sessionOfflineGraceMs?: number;
   logger?: (message: string) => void;
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Command, DeviceTaskState, JobStatus } from "../contracts/types.ts";
 import { nowIso } from "../db/time.ts";
+import { withTransaction } from "../db/transaction.ts";
 import type { Repositories } from "../repos/index.ts";
 
 /**
@@ -10,11 +11,11 @@ import type { Repositories } from "../repos/index.ts";
  * - end_job 回执 → 结束该设备会话，任务无进行中会话时 completed；
  * - 心跳自报 starting/recording/paused → 补建会话（回执丢失兜底）；
  * - 心跳自报 idle → 结束该设备会话；
- * - 设备离线超过宽限 → 会话按最后心跳时刻 aborted，任务无会话时 completed。
+ * - 设备连接断开或离线超过宽限 → 会话按最后心跳时刻 aborted，任务无会话时 completed。
  * 前端不再自行推断运行状态，一律以这里的会话与任务状态为准。
  */
 
-export const DEFAULT_SESSION_OFFLINE_GRACE_MS = 5 * 60_000;
+export const DEFAULT_SESSION_OFFLINE_GRACE_MS = 0;
 
 const LIVE_JOB_STATUSES: readonly JobStatus[] = ["dispatched", "running", "paused"];
 const RECORDING_TASK_STATES: readonly DeviceTaskState[] = ["starting", "recording", "paused"];
@@ -269,6 +270,36 @@ export function applyHeartbeat(repos: Repositories, input: HeartbeatDeriveInput)
 }
 
 /**
+ * 设备连接异常断开即视为掉线（T16 无宽限）：进行中的会话按最后心跳时刻 aborted。
+ * 新连接替换旧连接、服务关闭时由调用方跳过，避免误收口。
+ */
+export function abortSessionsOnDisconnect(
+  repos: Repositories,
+  deviceId: string,
+  at: string = nowIso(),
+): number {
+  return withTransaction(repos.devices.db, () => {
+    const rows = repos.sessions.db
+      .prepare(
+        `SELECT session_id, job_id, started_at FROM session
+         WHERE device_id = ? AND status = 'active'`,
+      )
+      .all(deviceId) as unknown as Array<{
+        session_id: string;
+        job_id: string;
+        started_at: string;
+      }>;
+    for (const row of rows) {
+      repos.sessions.end(row.session_id, "aborted", laterOf(at, row.started_at), {
+        end_origin: "offline",
+      });
+      completeJobIfNoActiveSession(repos, row.job_id);
+    }
+    return rows.length;
+  });
+}
+
+/**
  * 周期校正：结束离线超宽限设备的会话，并把没有进行中会话的开放性任务落终态。
  * 从未开始过的任务只在参与设备全部离线（或从未出现）且派发已过宽限时结束。
  */
@@ -358,4 +389,21 @@ export function reconcileDerivedState(
 /** 仅供测试与日志：任务当前是否仍处于开放性状态 */
 export function isLiveJob(status: JobStatus): boolean {
   return LIVE_JOB_STATUSES.includes(status);
+}
+
+/**
+ * 服务端视角的任务在途判定：存在开放性 job，且已向该设备下发过 start_job。
+ * 设备自报录制但任务已收口（例如离线宽限后完成）时，这里为 false，
+ * 运行态按在线展示，避免「没有任务却在运行」。
+ */
+export function deviceHasActiveTask(repos: Repositories, deviceId: string): boolean {
+  const row = repos.commands.db
+    .prepare(
+      `SELECT 1 AS ok FROM command c JOIN job j ON j.job_id = c.job_id
+       WHERE c.device_id = ? AND c.action = 'start_job'
+         AND j.status IN ('dispatched', 'running', 'paused')
+       LIMIT 1`,
+    )
+    .get(deviceId);
+  return row !== undefined;
 }

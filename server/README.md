@@ -63,36 +63,33 @@ data/               默认数据库与上传目录（不提交）
 | `HELMET_HUB_TOKEN` | 未设置 | 设置后 `/api` 与 `/ws` 需 Bearer 令牌；持令牌者按部署方 `admin` 记录审计 |
 | `HELMET_HUB_AUTH` | 开启 | 设为 `off` 关闭三角色鉴权，回到免登录演示路径 |
 | `HELMET_HUB_JWT_SECRET` | 随机生成 | 访问令牌签名密钥，至少 32 字符；不设则每次重启令牌全失效 |
-| `HELMET_HUB_DEVICE_TOKEN` | 未设置 | 设置后设备注册、心跳、取指令与指令回执（`/api/devices/register`、`/api/devices/:id/heartbeat`、`GET /api/devices/:id/commands`、`/api/commands/:id/result`）必须携带 `X-Device-Token` |
-| `HELMET_HUB_HEARTBEAT_INTERVAL_MS` | `5000` | 建议心跳间隔，随注册/心跳响应下发 |
+| `HELMET_HUB_HEARTBEAT_INTERVAL_MS` | `1000` | 建议心跳间隔，随注册响应与 `hello_ok` 下发 |
 | `HELMET_HUB_OFFLINE_TIMEOUT_MS` | `15000` | 超过该时长未心跳判离线 |
 | `HELMET_HUB_COMMAND_SWEEP_INTERVAL_MS` | `1000` | 指令超时判定轮询间隔 |
 
-设备侧接入示例（与用户登录互不影响）：
+设备侧接入（WebSocket，与用户登录互不影响）：
+
+设备身份用 **设备码**，一台一个、只由管理员登记。HTTP 只剩注册一个接口；心跳、指令、回执、作业总分都走 `ws://<IP>:8080/device` 长连接。
+
+1. 管理员登录网页「设置 → 设备码库」，新增一个码（推荐格式 `SYH-XXXX`，随机生成、不要用设备号或序号）；
+2. 设备首次带 `X-Device-Code` 注册即自动绑定并配对；码已被别的设备占用返回 403；
+3. 设备主动连 `ws://<IP>:8080/device`，5 秒内发 `hello`（`device_code` 放在报文里，不写进 URL）；
+4. 收到 `hello_ok` 后按 `heartbeat_interval_ms` 发 `heartbeat`，接收 `command` 推送并回 `command_result`；作业结束发 `summary` 上报总分，收到 `summary_ack` 后删除本地记录；
+5. 在设备码库移除该码 = 吊销：旧连接被 `kick`，设备再用旧码注册或握手一律失败。
+
+设备码等同密码：只应通过 HTTPS/`wss://` 或可信内网传输，不要写进日志。
 
 ```bash
+# 仅注册走 HTTP
 curl -X POST http://127.0.0.1:8080/api/devices/register \
   -H 'Content-Type: application/json' \
-  -H 'X-Device-Token: <设备令牌>' \
+  -H 'X-Device-Code: <已登记的设备码>' \
   -d '{"device_id":"edge-01","model":"SY-Helmet Edge","firmware_version":"v1.4.2"}'
-
-curl -X POST http://127.0.0.1:8080/api/devices/edge-01/heartbeat \
-  -H 'Content-Type: application/json' \
-  -H 'X-Device-Token: <设备令牌>' \
-  -d '{"battery_pct":86,"wifi":{"connected":true,"ssid":"SY-FIELD-A","rssi_dbm":-52},"hub_reachable":true,"cloud_reachable":false,"task_state":"recording","storage_free_bytes":31204147200,"state_version":7}'
-
-curl 'http://127.0.0.1:8080/api/devices/edge-01/commands?wait=25' \
-  -H 'X-Device-Token: <设备令牌>'
-
-curl -X POST http://127.0.0.1:8080/api/commands/<指令ID>/result \
-  -H 'Content-Type: application/json' \
-  -H 'X-Device-Token: <设备令牌>' \
-  -d '{"device_id":"edge-01","state":"completed"}'
 ```
 
-取指令是长轮询：有新指令立即返回，最多等 `wait` 秒（上限 25）。
+长连接消息格式见仓库根目录《设备接入协议_WebSocket_v1.1.md》。
 不想写设备代码时，用手机浏览器打开 `http://<电脑局域网IP>:8080/device`，
-在页面上填设备号与令牌即可模拟一台头盔。
+在页面上填设备号与设备码即可模拟一台头盔（页面自动完成注册与长连接）。
 
 ## 使用
 
@@ -113,7 +110,7 @@ curl -X POST http://127.0.0.1:8080/api/auth/login \
 curl http://127.0.0.1:8080/api/devices -H "Authorization: Bearer <access_token>"
 ```
 
-角色矩阵：读取需 `viewer`，写入需 `operator`，审计流水 `/api/audit` 仅 `admin`；
+角色矩阵：读取需 `viewer`，写入需 `operator`，审计流水 `/api/audit` 与设备码库 `/api/device-codes` 仅 `admin`；
 越权与未登录请求都会写入 `audit_log`。细节见 [docs/API.md](docs/API.md) 第 9 节。
 
 写入接口必须带 `Idempotency-Key`：

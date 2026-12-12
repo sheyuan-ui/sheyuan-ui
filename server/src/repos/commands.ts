@@ -10,6 +10,7 @@ interface CommandRow {
   session_id: string | null;
   job_id: string | null;
   expected_state_version: number;
+  expected_task_state_version: number | null;
   action: CommandAction;
   issued_at: string;
   expires_at: string;
@@ -26,6 +27,7 @@ function toCommand(row: CommandRow): Command {
     session_id: row.session_id,
     job_id: row.job_id,
     expected_state_version: row.expected_state_version,
+    expected_task_state_version: row.expected_task_state_version,
     action: row.action,
     issued_at: row.issued_at,
     expires_at: row.expires_at,
@@ -64,11 +66,12 @@ export class CommandRepository {
       this.db
         .prepare(
           `INSERT INTO command (
-             command_id, device_id, session_id, job_id, expected_state_version, action,
+             command_id, device_id, session_id, job_id, expected_state_version,
+             expected_task_state_version, action,
              issued_at, expires_at,
              result_state, result_code, result_message, finished_at,
              issued_by, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           command.command_id,
@@ -76,6 +79,7 @@ export class CommandRepository {
           command.session_id,
           command.job_id,
           command.expected_state_version,
+          command.expected_task_state_version,
           command.action,
           toIso(command.issued_at),
           toIso(command.expires_at),
