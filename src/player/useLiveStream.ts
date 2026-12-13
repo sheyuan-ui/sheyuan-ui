@@ -9,6 +9,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
+import { resolveEnvUrl } from "../utils/envUrl";
 import { MsePlayer } from "./mse";
 import {
   EMPTY_STATS,
@@ -41,7 +42,7 @@ export function resolveStreamTransport(): StreamTransport {
 }
 
 export function mseUrlFor(deviceId: string): string | null {
-  const template = (import.meta.env.VITE_MSE_URL ?? "").trim();
+  const template = resolveEnvUrl((import.meta.env.VITE_MSE_URL ?? "").trim());
   if (template.length === 0) return null;
   return template.replace("{deviceId}", encodeURIComponent(deviceId));
 }

@@ -1,4 +1,5 @@
 import { ERROR_CODES, isApiError, type ErrorCode } from "../contracts/errors";
+import { resolveEnvUrl } from "../utils/envUrl";
 import { ApiRequestError } from "./errors";
 import {
   clearSession,
@@ -15,8 +16,8 @@ import {
 const useMockRaw = (import.meta.env.VITE_USE_MOCK ?? "true").trim().toLowerCase();
 export const USE_MOCK = useMockRaw !== "false";
 
-/** 管理服务地址；留空走同源，开发时由 Vite 代理 /api */
-export const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/+$/, "");
+/** 管理服务地址；留空走同源，开发时由 Vite 代理 /api；可写 {host} 跟随页面主机名 */
+export const API_BASE = resolveEnvUrl(import.meta.env.VITE_API_BASE ?? "").replace(/\/+$/, "");
 
 export const AUTH_PATHS = {
   login: "/api/auth/login",
