@@ -32,7 +32,7 @@ ws://<管理服务 IP>:8080/device
 | 单条消息 | 一个 WebSocket 文本帧，UTF-8 JSON |
 | 字段命名 | `snake_case` |
 | 时间 | UTC ISO 8601，带毫秒 |
-| 单条上限 | 256 KB，超出服务端断开（1009） |
+| 单条上限 | 1 MiB，超出丢弃该条并回 `PAYLOAD_TOO_LARGE`，连接保留；超 8 MiB 才断开（1009） |
 | 明文 | 仅限可信局域网；跨不可信网络须改 `wss://` |
 | 注册 | 首次上线先走 HTTP 注册（自动配对），再建长连接 |
 
@@ -283,36 +283,42 @@ sequenceDiagram
   "frame_id": 15234,
   "frame_time_ms": 873421,
   "models": [
-    { "model_id": "behavior-v1", "result": {} },
-    { "model_id": "posture-v1", "result": {} }
+    { "model_id": "chicken", "result": {} },
+    { "model_id": "hand", "result": {} }
   ]
 }
 ```
 
-- `frame_id` 由统一采集入口生成、同一视频流内递增、两个模型共用。
-- `frame_time_ms` 是相对本次录制首帧的毫秒偏移，不是 Unix 时间戳：首帧为 0，后续使用当前帧 PTS 减去首帧 PTS；同一会话内单调不减，暂停恢复不归零，编码器分段时保持连续；掉线、重启、重新下发任务后新会话从 0 重计。设备应提供该字段，服务端当前容忍缺失；缺失时无法进行时间匹配。
+- `frame_id` 取鸡只检测的源帧编号；手部结果保留自己的源帧编号，不与外层 `frame_id` 强行统一，两个模型的源帧编号可以不同。
+- `frame_time_ms` 是相对本次录制首帧的毫秒偏移，不是 Unix 时间戳：首帧为 0，后续使用当前帧 PTS 减去首帧 PTS；算法结果场景用 `capture_timestamp_ms` 减去录制首帧的 `capture_timestamp_ms`。同一会话内单调不减，暂停恢复不归零，编码器分段时保持连续；掉线、重启、重新下发任务后新会话从 0 重计。设备应提供该字段，服务端当前容忍缺失；缺失时无法进行时间匹配。
 - `frame_time_ms` 与 HLS 播放时间的对应关系及网页叠加效果待联调确认，不使用固定延迟代替时间映射。
 - 服务端逐条接收，不回确认；只在出错时发 `error`：
   - 字段不合法 → `code = "INVALID_ARGUMENT"`，`details` 给出字段名；
-  - 超过 30 帧/秒/设备 → 服务端直接丢弃该帧，不逐条通知；设备不重试、不补传。
-- 全量上报，不降采样；吞吐目标 25 FPS。
+  - 超过 40 帧/秒/设备 → 服务端直接丢弃该帧，不逐条通知；设备不重试、不补传。
+- 全量上报，不降采样；吞吐目标 25～30 FPS（板端实测约 29.5 FPS）。
 - 本期服务端将帧结果实时转发给网页，不写入数据库、不提供历史查询；网页可为画面同步短暂缓存，过期后丢弃。以后需要保存或回看时另行设计，启用前未保存的数据无法找回。
 - 本期不保证跨时间的重复帧内容冲突检测；网页可按帧号和时间处理接收到的结果。
 - 仅接收该设备在对应作业下进行中会话的帧；会话结束后到达的帧返回 `CONFLICT`（`reason = "no_active_session"`），不改变任务/会话状态。
 
 ### 7.1 检测结果内容
 
-以下检测字段和示例依据《算法侧接口对接反馈与数据结构建议》整理，算法侧已提供其含义和结构，不需重新定义；适配现有 WebSocket 外层时的字段位置和模型标识仍需对齐，本节不改变原有外层报文：
+以下检测字段和示例依据《算法侧接口对接反馈与数据结构建议》整理，算法侧已提供其含义和结构，不需重新定义；本节不改变原有外层报文。模型标识与画面来源已与算法侧对齐：
+
+- 模型标识固定为 `chicken`（鸡只检测）与 `hand`（手部识别）。
+- 画面来源可用 `image.source` 标明；当前只处理左目，该字段可省略，缺省即左目。
+- 外层 `frame_id` 取鸡只检测的源帧编号；手部结果保留自己的源帧编号。
 
 - 鸡只检测：本帧处理状态（`ok` / `not_processed` / `error`）、状态说明及检测列表；每个目标包括 `detection_id`、可为 null 的 `track_id`、`class_id`、`class_name`、`confidence`、`bbox_xyxy`。
 - 手部识别：本帧处理状态及状态说明、手部列表；每只手包括 `hand_id`、左右手分类及置信度、`bbox_xyxy`、按 MediaPipe 编号顺序排列的 21 个 `landmarks`（`index`、`x`、`y`、`z`）。
-- 画面信息：原始 `width`、`height` 和是否水平镜像 `mirrored`；图像横纵坐标和检测框使用 0～1 的归一化坐标，`z` 为相对深度，不代表物理距离。
+- 两个结果各自带 `source_frame_id` 与 `source_capture_timestamp_ms`，标明该结果取自哪一帧；手部源帧可能比外层 `frame_id` 早 1～3 帧，网页按手部自己的源帧时间对齐，不按外层帧时间。
+- 手部状态除 `ok` / `not_processed` / `error` 外还有 `unmatched`：未匹配到有效手部结果，此时 `source_frame_id`、`source_capture_timestamp_ms` 与顶层 `match_delta_ms` 均为 null，`message` 给出原因，设备端原样转发、不补值。
+- 画面信息：原始 `width`、`height`、是否水平镜像 `mirrored` 及可选的来源 `source`（缺省即左目）；图像横纵坐标和检测框使用 0～1 的归一化坐标，`z` 为相对深度，不代表物理距离。
 - 模型正常处理但没有目标时，状态仍为 `ok`，对应列表为空；未处理和出错分别使用 `not_processed`、`error`。
 - 网页默认展示鸡只检测框和手部骨架；类别和置信度保留在数据中，默认不显示。
 
 **WebSocket 承载示例（基于算法侧已有示例）**
 
-检测字段沿用算法侧已有示例；为展示如何嵌入本协议，模型标识及 `image` 所处位置暂用示例，尚需与设备、算法侧对齐。算法侧原示例只展示了一个关键点；此处为展示完整结构，21 个关键点的坐标使用占位值，不代表实际手部形状。时间字段采用本修订稿第 7 节定义。
+检测字段沿用算法侧已有示例；模型标识与 `image` 位置已对齐。算法侧原示例只展示了一个关键点；此处为展示完整结构，21 个关键点的坐标使用占位值，不代表实际手部形状。时间字段采用本修订稿第 7 节定义。
 
 ```json
 {
@@ -323,11 +329,12 @@ sequenceDiagram
   "image": {
     "width": 1280,
     "height": 720,
-    "mirrored": false
+    "mirrored": false,
+    "source": "left"
   },
   "models": [
     {
-      "model_id": "yolo11n-example",
+      "model_id": "chicken",
       "result": {
         "status": "ok",
         "message": null,
@@ -349,7 +356,7 @@ sequenceDiagram
       }
     },
     {
-      "model_id": "hand-landmarker-example",
+      "model_id": "hand",
       "result": {
         "status": "ok",
         "message": null,
@@ -527,7 +534,7 @@ sequenceDiagram
 }
 ```
 
-- `total_score` 0–100，必填。
+- `total_score` 0–100，必填。算法端无法计算评分时不发 `summary`，不用 0 分代替；该作业即无评分记录。
 - `idempotency_key` 每次提交一个新的 uuid：同键同体重放首次结果；同键不同体回 `error`（`CONFLICT`）；换新键视为重算，`score_version` 再 +1。
 - 服务端写入该设备在该作业下最新一条会话的评分，不改变任务/会话状态。会话已 `ended` 或 `aborted` 也受理——作业结束时断线被收口后，评分仍能补录。
 - 该设备在该作业下没有会话 → `error`，`code = "CONFLICT"`，`reason = "no_session"`。
@@ -560,7 +567,7 @@ sequenceDiagram
 | 帧对应的会话不在进行中或不存在 | `CONFLICT`（`reason = "no_active_session"`） | 不重试该帧 |
 | 总分对应作业下无该设备会话 | `CONFLICT`（`reason = "no_session"`） | 不重试 |
 | 作业不存在 | `NOT_FOUND` | 不重试 |
-| 单条超 256 KB | `PAYLOAD_TOO_LARGE` | 服务端断开（1009） |
+| 单条超 1 MiB | `PAYLOAD_TOO_LARGE` | 丢弃该条，连接保留；单条超 8 MiB 才断开（1009） |
 | 服务内部错误 | `INTERNAL` | 可重试一次 |
 
 - 服务端主动断开用 1008；被新连接替换时先发 `kick` 再以 1000 关闭。
@@ -579,7 +586,7 @@ sequenceDiagram
 | 指令回执 `command_result`（幂等、终态冲突、落库与审计） | 已实现 |
 | 掉线即收口（会话 `aborted`、任务完成，无宽限、不补传） | 已实现 |
 | `kick`（新连接替换、设备码吊销） | 已实现 |
-| 帧级结果接收与实时转发 | 基本校验、按设备订阅转发及 30 帧/秒限流已实现；本期不入库，结束后到达的帧返回 `CONFLICT`；结果字段和同步方式待确认 |
+| 帧级结果接收与实时转发 | 基本校验、按设备订阅转发及 40 帧/秒限流已实现；本期不入库，结束后到达的帧返回 `CONFLICT`；结果字段已与算法侧对齐，同步方式待确认 |
 | 网页视频叠加与时间同步 | 未实现，待联调 |
 | 作业总分写入评估记录（`summary` → `summary_ack`，`ended` / `aborted` 会话受理、同键重发） | 已实现 |
 | HTTP 设备侧心跳、取指令、指令回执 | **已删除** |
@@ -593,7 +600,7 @@ sequenceDiagram
 - 设备侧必要信号按 T16 §3.2 选报，读不到的可选字段省略、发 `null` 或发 `-10000` 均可；必填字段不发 `-10000`。
 - 掉线即停录；`frame` 不缓存、不补传；重连后按真实状态发第一帧心跳（通常 `idle`）。
 - 指令按 `command_id` 去重，执行前核对 `expires_at` 与 `expected_task_state_version`；`expected_state_version` 仅记录，不做拒绝依据。
-- 帧结果两个模型共用同一 `frame_id`，采集入口生成。
+- 帧结果外层 `frame_id` 取鸡只检测的源帧编号；手部结果保留自己的源帧编号。
 - 评分在发送前落盘，收到 `summary_ack` 才删除；未确认前断线或重启，重连后用同一 `idempotency_key` 重发。新 `idempotency_key` 只在明确重算时生成。
 - 电量读不到报 `null`；`hub_reachable` 可省略。
 
