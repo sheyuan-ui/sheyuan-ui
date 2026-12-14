@@ -20,7 +20,13 @@ interface TestServer {
   wsBase: string;
 }
 
-async function startServer(): Promise<TestServer> {
+async function startServer(
+  options: {
+    frameRateLimit?: number;
+    maxMessageBytes?: number;
+    logger?: (message: string) => void;
+  } = {},
+): Promise<TestServer> {
   const db = openDatabase({ file: ":memory:" });
   migrate(db, migrationsDir);
   const app = createHelmetServer({
@@ -30,7 +36,9 @@ async function startServer(): Promise<TestServer> {
     offlineTimeoutMs: 300,
     heartbeatIntervalMs: 60_000,
     commandSweepIntervalMs: 60_000,
-    logger: () => {},
+    frameRateLimit: options.frameRateLimit,
+    maxMessageBytes: options.maxMessageBytes,
+    logger: options.logger ?? (() => {}),
   });
   const address = await app.listen(0, "127.0.0.1");
   return {
@@ -217,6 +225,117 @@ describe("设备 WebSocket 接入", () => {
     } finally {
       browser.socket.terminate();
       await client.close();
+    }
+  });
+
+  test("帧率上限可配置：超额帧静默丢弃，不回 error，并记录首帧日志", async () => {
+    const logs: string[] = [];
+    const limited = await startServer({ frameRateLimit: 2, logger: (message) => logs.push(message) });
+    try {
+      const deviceId = "ws-frame-limit";
+      const { jobId } = await seedSummarySession(limited, deviceId);
+      const browser = await openBrowser(limited, "device.status");
+      const client = await DeviceClient.connect(limited.wsBase, {
+        deviceId,
+        deviceCode: codeOf(deviceId),
+      });
+      try {
+        const subscribed = waitForBroker(browser.socket, (m) => m.type === "subscribed_frames");
+        browser.socket.send(JSON.stringify({ type: "subscribe_frames", device_id: deviceId }));
+        await subscribed;
+        const frames: Message[] = [];
+        browser.socket.on("message", (raw) => {
+          const message = JSON.parse(raw.toString()) as Message;
+          if (message.topic === "algorithm.frame") frames.push(message);
+        });
+        for (let frameId = 1; frameId <= 5; frameId += 1) {
+          client.send({
+            type: "frame",
+            job_id: jobId,
+            frame_id: frameId,
+            frame_time_ms: frameId * 40,
+            models: [{ model_id: "yolo11n", result: { status: "ok", detections: [] } }],
+          });
+        }
+        await waitUntil(() => frames.length >= 2);
+        await client.expectNone((message) => message.type === "error");
+        assert.equal(frames.length, 2);
+        assert.ok(logs.some((line) => line.includes("首帧已转发") && line.includes(jobId)));
+      } finally {
+        browser.socket.terminate();
+        await client.close();
+      }
+    } finally {
+      await limited.app.close();
+      limited.db.close();
+    }
+  });
+
+  test("单条帧超过 256 KiB 仍可转发（默认上限放宽到 1 MiB）", async () => {
+    const deviceId = "ws-frame-large";
+    const { jobId, session } = await seedSummarySession(ctx, deviceId);
+    const browser = await openBrowser(ctx, "device.status");
+    const client = await DeviceClient.connect(ctx.wsBase, { deviceId, deviceCode: codeOf(deviceId) });
+    try {
+      const subscribed = waitForBroker(browser.socket, (m) => m.type === "subscribed_frames");
+      browser.socket.send(JSON.stringify({ type: "subscribe_frames", device_id: deviceId }));
+      await subscribed;
+      const frame = {
+        type: "frame",
+        job_id: jobId,
+        frame_id: 1,
+        frame_time_ms: 40,
+        models: [{ model_id: "yolo11n", result: { status: "ok", message: "x".repeat(300 * 1024) } }],
+      };
+      const forwarded = waitForBroker(browser.socket, (m) => m.topic === "algorithm.frame");
+      client.send(frame);
+      const message = await forwarded;
+      assert.equal((message.data as { session_id?: unknown }).session_id, session.session_id);
+    } finally {
+      browser.socket.terminate();
+      await client.close();
+    }
+  });
+
+  test("单条消息超限：只丢该条并回 PAYLOAD_TOO_LARGE，连接保留可继续发帧", async () => {
+    const small = await startServer({ maxMessageBytes: 2 * 1024 });
+    try {
+      const deviceId = "ws-frame-oversize";
+      const { jobId } = await seedSummarySession(small, deviceId);
+      const browser = await openBrowser(small, "device.status");
+      const client = await DeviceClient.connect(small.wsBase, {
+        deviceId,
+        deviceCode: codeOf(deviceId),
+      });
+      try {
+        const subscribed = waitForBroker(browser.socket, (m) => m.type === "subscribed_frames");
+        browser.socket.send(JSON.stringify({ type: "subscribe_frames", device_id: deviceId }));
+        await subscribed;
+        client.send({
+          type: "frame",
+          job_id: jobId,
+          frame_id: 1,
+          models: [{ model_id: "yolo11n", result: { message: "x".repeat(8 * 1024) } }],
+        });
+        const error = await client.waitFor((m) => m.type === "error");
+        assert.equal(error.code, "PAYLOAD_TOO_LARGE");
+
+        const forwarded = waitForBroker(browser.socket, (m) => m.topic === "algorithm.frame");
+        client.send({
+          type: "frame",
+          job_id: jobId,
+          frame_id: 2,
+          models: [{ model_id: "yolo11n", result: { status: "ok" } }],
+        });
+        const message = await forwarded;
+        assert.equal((message.data as { frame_id?: unknown }).frame_id, 2);
+      } finally {
+        browser.socket.terminate();
+        await client.close();
+      }
+    } finally {
+      await small.app.close();
+      small.db.close();
     }
   });
 

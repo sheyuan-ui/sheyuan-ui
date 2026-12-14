@@ -52,7 +52,7 @@ $env:HELMET_DEVICE_CODE = [System.Net.NetworkCredential]::new('', $deviceSecret)
 | 动作 | 模拟 start/pause/resume/end；sync_time 使用 hello_ok 的软件时钟估计，不设置操作系统时钟；snapshot/reboot 未接入，明确回 rejected / NOT_IMPLEMENTED |
 | 断线 | 连接结束后停止硬件、清空本连接命令队列并回到 idle；退避约 1、2、4、8、16、30 秒并加入 ±20% 抖动；旧作业不自动续作 |
 | 踢线/鉴权失败 | stop 后退出，由管理员检查设备码或重复进程，不与另一客户端反复争抢 |
-| 帧结果 | 算法按需调用，约 25 FPS 上限；不落本地库、不做断线补传；消息超过 256 KB 拒绝发送 |
+| 帧结果 | 算法按需调用，约 30 FPS 上限；不落本地库、不做断线补传；消息超过 1 MB 拒绝发送 |
 | 总分 | 发送前 SQLite 提交，直到收到匹配 job_id / idempotency_key / total_score 的 summary_ack 才删除；重连及进程重启后同键补传 |
 
 WebSocket 的 Ping/Pong 用于发现连接故障，**不能代替每秒业务心跳**。客户端只能在检测到断线后停录；测试中“拔网线到检测断线”的时间不能承诺为 0。生产设备应同时接网络链路/网卡事件，并在网络失联时直接停录。

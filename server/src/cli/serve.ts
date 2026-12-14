@@ -42,6 +42,8 @@ const app = createHelmetServer({
   offlineTimeoutMs: intEnv("HELMET_HUB_OFFLINE_TIMEOUT_MS"),
   sessionOfflineGraceMs: intEnv("HELMET_HUB_SESSION_OFFLINE_GRACE_MS"),
   commandSweepIntervalMs: intEnv("HELMET_HUB_COMMAND_SWEEP_INTERVAL_MS"),
+  frameRateLimit: intEnv("HELMET_HUB_FRAME_RATE_LIMIT"),
+  maxMessageBytes: intEnv("HELMET_HUB_MAX_MESSAGE_BYTES"),
   // 预览网关读 HELMET_HUB_MEDIA_GATEWAY_URL / _TIMEOUT_MS / HELMET_HUB_ICE_SERVERS，未配置时为占位实现
   previewTtlMs: intEnv("HELMET_HUB_PREVIEW_TTL_MS"),
   logger: (message) => console.error(message),

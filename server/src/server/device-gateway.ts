@@ -22,11 +22,34 @@ import { asObject, enumOf, int, isoStr, nullableStr, str } from "./validate.ts";
 
 /** 握手超时：连上后 5 秒内必须发 hello */
 const HELLO_TIMEOUT_MS = 5_000;
-/** 单条消息上限，超出由 ws 以 1009 断开 */
-const MAX_MESSAGE_BYTES = 256 * 1024;
+/** 单条消息默认上限 1 MiB；算法侧要求至少 256 KiB，这里留足余量 */
+const DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024;
+/**
+ * ws 自身的解析硬顶：超过才由 ws 以 1009 断开，防止单条畸形大包把内存打满。
+ * 业务上限（maxMessageBytes）在消息回调里判定，超限只丢该条，连接保留。
+ */
+const HARD_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
+/** 单设备每秒最多接收的帧数，超出静默丢弃；算法侧 25～30 FPS，留出抖动余量 */
+const DEFAULT_FRAME_RATE_LIMIT = 40;
+/** 帧结果联调日志周期：有帧到达时每 5 秒汇总一行 */
+const FRAME_LOG_INTERVAL_MS = 5_000;
+/** 帧被拒的日志间隔，避免 30 帧/秒时刷屏 */
+const FRAME_REJECT_LOG_INTERVAL_MS = 1_000;
 const MAX_PENDING_COMMANDS = 50;
 const CLOSE_NORMAL = 1000;
 const CLOSE_POLICY = 1008;
+
+interface FrameStats {
+  received: number;
+  forwarded: number;
+  rateLimited: number;
+  rejected: number;
+  lastFrameId: number | null;
+  windowStart: number;
+  windowReceived: number;
+  lastLogAt: number;
+  lastRejectLogAt: number;
+}
 
 interface Session {
   deviceId: string;
@@ -38,6 +61,7 @@ interface Session {
   unsubscribeCommands: () => void;
   unregisterChannel: () => void;
   frameTimes: number[];
+  frameStats: FrameStats;
 }
 
 export interface DeviceGatewayOptions {
@@ -45,6 +69,10 @@ export interface DeviceGatewayOptions {
   hub: Hub;
   heartbeatIntervalMs: number;
   offlineTimeoutMs: number;
+  /** 单设备每秒帧数硬上限，默认 40（算法侧 25～30 FPS 加抖动余量） */
+  frameRateLimit?: number;
+  /** 单条消息字节上限，默认 1 MiB；超出只丢弃该条并回 error，连接保留 */
+  maxMessageBytes?: number;
   logger?: (message: string) => void;
 }
 
@@ -59,6 +87,12 @@ function rawToText(raw: RawData): string {
   if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
   if (Buffer.isBuffer(raw)) return raw.toString("utf8");
   return Buffer.from(raw).toString("utf8");
+}
+
+function rawByteLength(raw: RawData): number {
+  if (Array.isArray(raw)) return raw.reduce((sum, part) => sum + part.length, 0);
+  if (Buffer.isBuffer(raw)) return raw.length;
+  return raw.byteLength;
 }
 
 function parseMessage(raw: RawData): Record<string, unknown> | null {
@@ -83,8 +117,19 @@ function parseMessage(raw: RawData): Record<string, unknown> | null {
  */
 export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGateway {
   const { repos, hub } = options;
+  const frameRateLimit = options.frameRateLimit ?? DEFAULT_FRAME_RATE_LIMIT;
+  if (!Number.isInteger(frameRateLimit) || frameRateLimit <= 0) {
+    throw new Error("frameRateLimit 必须为正整数");
+  }
+  const maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+  if (!Number.isInteger(maxMessageBytes) || maxMessageBytes <= 0) {
+    throw new Error("maxMessageBytes 必须为正整数");
+  }
   const sessions = new Map<string, Session>();
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: Math.max(maxMessageBytes, HARD_MAX_MESSAGE_BYTES),
+  });
   let shuttingDown = false;
 
   function send(socket: WebSocket, message: unknown): boolean {
@@ -226,6 +271,17 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
       unsubscribeCommands: () => {},
       unregisterChannel: () => {},
       frameTimes: [],
+      frameStats: {
+        received: 0,
+        forwarded: 0,
+        rateLimited: 0,
+        rejected: 0,
+        lastFrameId: null,
+        windowStart: 0,
+        windowReceived: 0,
+        lastLogAt: 0,
+        lastRejectLogAt: 0,
+      },
     };
     session.unsubscribeCommands = onCommandAvailable(deviceId, () => pushPending(deviceId));
     session.unregisterChannel = hub.registerDeviceChannel(deviceId, (reason) => {
@@ -297,6 +353,87 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
     }
   }
 
+  /**
+   * 帧级算法结果：只做基本校验并实时转发，不入库、不回确认。
+   * 超出帧率上限的帧静默丢弃；其余错误逐条回 error，连接保留。
+   */
+  function handleFrame(session: Session, input: Record<string, unknown>): void {
+    const stats = session.frameStats;
+    const now = Date.now();
+    if (stats.windowStart === 0) {
+      // 统计窗口从首帧开始算，避免把连上后空闲的时间算进频率。
+      stats.windowStart = now;
+      stats.lastLogAt = now;
+    }
+    stats.received += 1;
+    stats.windowReceived += 1;
+    if (now - stats.lastLogAt >= FRAME_LOG_INTERVAL_MS) {
+      const seconds = Math.max((now - stats.windowStart) / 1000, 0.001);
+      options.logger?.(
+        `帧结果 device=${session.deviceId} 累计接收=${stats.received} 转发=${stats.forwarded} ` +
+          `限流丢弃=${stats.rateLimited} 校验失败=${stats.rejected} ` +
+          `最近帧号=${stats.lastFrameId ?? "-"} 本窗口频率=${(stats.windowReceived / seconds).toFixed(1)}/秒`,
+      );
+      stats.lastLogAt = now;
+      stats.windowStart = now;
+      stats.windowReceived = 0;
+    }
+
+    // 滑动窗口限制单设备吞吐，超额静默丢弃，避免旧帧排队。
+    session.frameTimes = session.frameTimes.filter((time) => time > now - 1000);
+    if (session.frameTimes.length >= frameRateLimit) {
+      stats.rateLimited += 1;
+      return;
+    }
+    session.frameTimes.push(now);
+
+    try {
+      const jobId = str(input, "job_id");
+      const frameId = int(input, "frame_id", { min: 0 });
+      if (input.frame_time_ms !== undefined) int(input, "frame_time_ms", { min: 0 });
+      if (!Array.isArray(input.models) || input.models.length === 0) {
+        throw new HttpError("INVALID_ARGUMENT", "models 必须是非空数组", { field: "models" });
+      }
+      const ids = new Set<string>();
+      for (const value of input.models) {
+        const model = asObject(value, "models[]");
+        const id = str(model, "model_id");
+        if (ids.has(id)) throw new HttpError("INVALID_ARGUMENT", "model_id 重复", { field: "models" });
+        ids.add(id);
+        asObject(model.result, "models[].result");
+      }
+      if (repos.jobs.get(jobId) === null) throw new HttpError("NOT_FOUND", "作业不存在");
+      const active = repos.sessions.findActiveByDevice(session.deviceId);
+      if (active === null || active.job_id !== jobId) {
+        throw new HttpError("CONFLICT", "设备没有该作业的进行中会话", { reason: "no_active_session" });
+      }
+      // 只转发已鉴权设备的原始模型结果，不写库、不影响会话状态。
+      hub.publish(WS_TOPICS.algorithmFrame, {
+        ...input,
+        device_id: session.deviceId,
+        session_id: active.session_id,
+      });
+      stats.forwarded += 1;
+      stats.lastFrameId = frameId;
+      if (stats.forwarded === 1) {
+        options.logger?.(
+          `首帧已转发 device=${session.deviceId} job_id=${jobId} frame_id=${frameId} ` +
+            `session_id=${active.session_id}`,
+        );
+      }
+    } catch (error) {
+      stats.rejected += 1;
+      if (now - stats.lastRejectLogAt >= FRAME_REJECT_LOG_INTERVAL_MS) {
+        stats.lastRejectLogAt = now;
+        const payload = toErrorPayload(error);
+        options.logger?.(
+          `帧结果被拒 device=${session.deviceId} code=${payload.code} ${payload.message}`,
+        );
+      }
+      sendError(session.socket, error);
+    }
+  }
+
   function handleMessage(session: Session, input: Record<string, unknown>): void {
     if (input.type === "heartbeat") {
       handleHeartbeat(session, input);
@@ -311,36 +448,7 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
       return;
     }
     if (input.type === "frame") {
-      try {
-        // 滑动窗口限制单设备吞吐，超额静默丢弃，避免旧帧排队。
-        const now = Date.now();
-        session.frameTimes = session.frameTimes.filter((time) => time > now - 1000);
-        if (session.frameTimes.length >= 30) return;
-        session.frameTimes.push(now);
-        const jobId = str(input, "job_id");
-        int(input, "frame_id", { min: 0 });
-        if (input.frame_time_ms !== undefined) int(input, "frame_time_ms", { min: 0 });
-        if (!Array.isArray(input.models) || input.models.length === 0) {
-          throw new HttpError("INVALID_ARGUMENT", "models 必须是非空数组", { field: "models" });
-        }
-        const ids = new Set<string>();
-        for (const value of input.models) {
-          const model = asObject(value, "models[]");
-          const id = str(model, "model_id");
-          if (ids.has(id)) throw new HttpError("INVALID_ARGUMENT", "model_id 重复", { field: "models" });
-          ids.add(id);
-          asObject(model.result, "models[].result");
-        }
-        if (repos.jobs.get(jobId) === null) throw new HttpError("NOT_FOUND", "作业不存在");
-        const active = repos.sessions.findActiveByDevice(session.deviceId);
-        if (active === null || active.job_id !== jobId) {
-          throw new HttpError("CONFLICT", "设备没有该作业的进行中会话", { reason: "no_active_session" });
-        }
-        // 只转发已鉴权设备的原始模型结果，不写库、不影响会话状态。
-        hub.publish(WS_TOPICS.algorithmFrame, { ...input, device_id: session.deviceId, session_id: active.session_id });
-      } catch (error) {
-        sendError(session.socket, error);
-      }
+      handleFrame(session, input);
       return;
     }
     sendError(
@@ -365,6 +473,18 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
     socket.on("message", (raw, isBinary) => {
       if (isBinary) {
         sendError(socket, new HttpError("INVALID_ARGUMENT", "消息必须是 UTF-8 JSON 文本帧"));
+        return;
+      }
+      const size = rawByteLength(raw);
+      if (size > maxMessageBytes) {
+        // 单条超限只丢这一条：算法端不能因为偶尔的大包被踢下线。
+        sendError(
+          socket,
+          new HttpError("PAYLOAD_TOO_LARGE", `单条消息超过 ${maxMessageBytes} 字节`, {
+            limit: String(maxMessageBytes),
+            size: String(size),
+          }),
+        );
         return;
       }
       const message = parseMessage(raw);

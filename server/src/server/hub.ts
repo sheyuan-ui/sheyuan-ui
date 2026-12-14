@@ -8,6 +8,8 @@ export type WsTopic = (typeof WS_TOPICS)[keyof typeof WS_TOPICS];
 // 高频算法数据必须显式订阅，避免旧客户端默认接收整场作业的帧。
 const ALL_TOPICS: WsTopic[] = Object.values(WS_TOPICS).filter((topic) => topic !== WS_TOPICS.algorithmFrame);
 const TOPIC_SET = new Set<string>(Object.values(WS_TOPICS));
+/** 浏览器待发缓冲超过该值就丢帧；单条帧上限 1 MiB，缓冲至少要能容下几帧 */
+const FRAME_BUFFER_LIMIT_BYTES = 2 * 1024 * 1024;
 
 function isTopic(value: string): value is WsTopic {
   return TOPIC_SET.has(value);
@@ -88,7 +90,7 @@ export class Hub {
         const deviceId = (data as { device_id?: unknown }).device_id;
         if (state.frameDevice !== deviceId || !this.authorizeFrames(state.frameToken)) continue;
         // 慢浏览器直接丢帧，不能无限堆积旧画面。
-        if (client.bufferedAmount > 512 * 1024) continue;
+        if (client.bufferedAmount > FRAME_BUFFER_LIMIT_BYTES) continue;
       }
       client.send(message);
     }

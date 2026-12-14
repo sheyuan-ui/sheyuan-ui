@@ -50,6 +50,10 @@ export interface HelmetServerOptions {
   sessionOfflineGraceMs?: number;
   /** 指令超时判定轮询间隔，默认 1 秒 */
   commandSweepIntervalMs?: number;
+  /** 单设备每秒帧结果硬上限，默认 40；超出静默丢弃 */
+  frameRateLimit?: number;
+  /** 设备长连接单条消息字节上限，默认 1 MiB；超出以 1009 断开 */
+  maxMessageBytes?: number;
   /** 预览协商网关；未提供时按 HELMET_HUB_MEDIA_GATEWAY_URL 选择实现 */
   mediaGateway?: MediaGateway;
   /** 预览会话有效期，默认 120 秒 */
@@ -170,6 +174,8 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     hub,
     heartbeatIntervalMs: sweeper.heartbeatIntervalMs,
     offlineTimeoutMs: sweeper.offlineTimeoutMs,
+    frameRateLimit: options.frameRateLimit,
+    maxMessageBytes: options.maxMessageBytes,
     logger: options.logger,
   });
 

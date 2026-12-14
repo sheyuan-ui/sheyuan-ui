@@ -28,7 +28,9 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 LOG = logging.getLogger("device-client")
-MAX_BYTES = 256 * 1024
+MAX_BYTES = 1024 * 1024
+# 算法侧要求 25～30 FPS；示例按 30 FPS 上限发送，超出部分直接丢弃。
+FRAME_FPS = 30
 TERMINAL_SUMMARY_ERRORS = {"NOT_FOUND", "INVALID_ARGUMENT", "CONFLICT"}
 # 《设备接口必要定义》：设备无值时统一填 -10000，不论声明类型都不是业务值；
 # 服务端按“未提供”处理并存 NULL，不会拒绝心跳。
@@ -216,7 +218,7 @@ class DeviceClient:
     async def send(self, message: dict) -> None:
         text = json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(text.encode()) > MAX_BYTES:
-            raise ValueError("消息超过 256 KB")
+            raise ValueError(f"消息超过 {MAX_BYTES // 1024} KB")
         async with self.send_lock:
             if self.ws is None:
                 raise ConnectionError("设备当前未连接")
@@ -286,7 +288,7 @@ class DeviceClient:
             raise ValueError("帧号须为非负整数，帧时间须为非负且单调不减的整数")
         if not models:
             raise ValueError("models 不能为空")
-        self.next_frame_send = now + 1 / 25
+        self.next_frame_send = now + 1 / FRAME_FPS
         self.last_frame_time = frame_time_ms
         # 发送堵塞时终止连接，让 run() 停录；不让旧帧无限积压。
         try:
