@@ -16,11 +16,13 @@ import { fetchJob } from "../../api/jobs";
 import { useRequest } from "../../api/useRequest";
 import type {
   DeviceStateReason,
+  DeviceStatus,
   DeviceTaskState,
   Event,
   ReviewConclusion,
   Session,
 } from "../../contracts/types";
+import { mockDeviceStatus } from "../../contracts/mock";
 
 type Phase = "running" | "online" | "offline" | "fault";
 type Tone = "ok" | "gold" | "cyan" | "danger" | "dim";
@@ -114,6 +116,19 @@ interface ManagedDevice {
   screenHeartbeatOk?: boolean | null;
   screenLastAckAgeMs?: number | null;
   screenHbMissed?: number | null;
+  model?: string | null;
+  firmwareVersion?: string | null;
+  wifiConnected?: boolean | null;
+  cameraNodeMap?: string | null;
+  cameraOpenedLeft?: boolean | null;
+  cameraOpenedRight?: boolean | null;
+  powerNormalOff?: boolean | null;
+  powerForceOff?: boolean | null;
+  audioPathOk?: boolean | null;
+  audioLastPlayOk?: boolean | null;
+  audioLastPlayCode?: string | null;
+  audioHpPlugged?: boolean | null;
+  networkProvisionState?: string | null;
 }
 
 const INITIAL_DEVICES: ManagedDevice[] = [
@@ -343,7 +358,6 @@ interface SignalGroup {
   key: string;
   label: string;
   items: SignalItem[];
-  advanced?: boolean;
 }
 
 const readingNum = (text: string) => {
@@ -375,49 +389,70 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
   const freePct = h.free.includes("·") ? readingNum(h.free.split("·")[1]) : null;
   const groups: SignalGroup[] = [];
 
+  const boardItems = presentOnly([
+    { label: "型号", value: textValue(device.model) },
+    { label: "平台", value: textValue(device.boardPlatform) },
+    { label: "固件版本", value: textValue(device.firmwareVersion) },
+    { label: "CPU 负载", value: numText(device.boardCpuLoadPct, "%") },
+    { label: "可用内存", value: numText(device.boardMemAvailableMb, " MB") },
+  ]);
   if (preset) {
     const temp = readingNum(h.temp);
-    groups.push(
-      {
-        key: "board",
-        label: "计算板",
-        advanced: true,
-        items: [
-          { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
-          { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
-          { label: "推理耗时", value: h.infer },
-        ],
-      },
-      {
-        key: "camera",
-        label: "相机",
-        advanced: true,
-        items: [
-          { label: "末帧年龄", value: h.frameAge },
-          { label: "帧率", value: h.fps, tone: h.fps === "0 fps" ? "danger" : undefined },
-          { label: "丢帧率", value: h.drop },
-        ],
-      },
+    boardItems.unshift(
+      { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
+      { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
+      { label: "推理耗时", value: h.infer },
     );
-  } else {
-    const boardItems = presentOnly([
-      { label: "平台", value: textValue(device.boardPlatform) },
-      { label: "CPU 负载", value: numText(device.boardCpuLoadPct, "%") },
-      { label: "可用内存", value: numText(device.boardMemAvailableMb, " MB") },
-    ]);
-    if (boardItems.length > 0) {
-      groups.push({ key: "board", label: "计算板", advanced: true, items: boardItems });
-    }
+  }
+  if (boardItems.length > 0) {
+    groups.push({ key: "board", label: "计算板", items: boardItems });
+  }
+
+  const leftOpen = boolText(device.cameraOpenedLeft, "成功", "失败");
+  const rightOpen = boolText(device.cameraOpenedRight, "成功", "失败");
+  const nodeMap = device.cameraNodeMap;
+  const cameraItems: SignalItem[] = preset
+    ? [
+        { label: "末帧年龄", value: h.frameAge },
+        { label: "帧率", value: h.fps, tone: h.fps === "0 fps" ? "danger" : undefined },
+        { label: "丢帧率", value: h.drop },
+      ]
+    : [];
+  cameraItems.push(
+    ...presentOnly([
+      {
+        label: "相机接入",
+        value: nodeMap ? nodeMap : nodeMap === "" ? "未接入" : "--",
+        tone: nodeMap === "" ? "danger" : undefined,
+      },
+      { label: "左目打开", value: leftOpen, tone: badValue(leftOpen, "失败", "danger") },
+      { label: "右目打开", value: rightOpen, tone: badValue(rightOpen, "失败", "danger") },
+    ]),
+  );
+  if (cameraItems.length > 0) {
+    groups.push({ key: "camera", label: "相机", items: cameraItems });
   }
 
   const ssid = textValue(device.wifiSsid);
+  const provision = textValue(device.networkProvisionState);
+  const wifiConnected = device.wifiConnected ?? null;
   groups.push({
     key: "network",
     label: "网络",
     items: [
+      ...(wifiConnected === null
+        ? []
+        : [
+            {
+              label: "Wi-Fi 连接",
+              value: wifiConnected ? "已连接" : "未连接",
+              tone: wifiConnected ? undefined : ("danger" as const),
+            },
+          ]),
       ...(ssid === "--" ? [] : [{ label: "Wi-Fi 名称", value: ssid }]),
       { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
       { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
+      ...(provision === "--" ? [] : [{ label: "配网状态", value: provision }]),
     ],
   });
 
@@ -425,7 +460,6 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     groups.push({
       key: "stream",
       label: "预览推流",
-      advanced: true,
       items: [
         { label: "端到端延迟", value: h.latency },
         { label: "首帧时间", value: h.firstFrame },
@@ -452,27 +486,26 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     ],
   });
 
-  if (preset) {
-    groups.push({
-      key: "power",
-      label: "电源通路",
-      advanced: true,
-      items: [
+  const shutdown = boolText(device.powerLastSessionClosed, "正常", "异常");
+  const powerItems: SignalItem[] = preset
+    ? [
         {
           label: "上次是否正常关闭",
           value: h.shutdown,
           tone: h.shutdown === "异常" ? "danger" : h.shutdown === "未知" ? "dim" : undefined,
         },
-      ],
-    });
-  } else {
-    const shutdown = boolText(device.powerLastSessionClosed, "正常", "异常");
-    const powerItems = presentOnly([
-      { label: "上次是否正常关闭", value: shutdown, tone: badValue(shutdown, "异常", "danger") },
-    ]);
-    if (powerItems.length > 0) {
-      groups.push({ key: "power", label: "电源通路", advanced: true, items: powerItems });
-    }
+      ]
+    : presentOnly([
+        { label: "上次是否正常关闭", value: shutdown, tone: badValue(shutdown, "异常", "danger") },
+      ]);
+  powerItems.push(
+    ...presentOnly([
+      { label: "长按 3 s 正常关机", value: boolText(device.powerNormalOff, "是", "否") },
+      { label: "按住 8 s 强制断电", value: boolText(device.powerForceOff, "是", "否") },
+    ]),
+  );
+  if (powerItems.length > 0) {
+    groups.push({ key: "power", label: "电源通路", items: powerItems });
   }
 
   const storageItems: SignalItem[] = [
@@ -502,30 +535,40 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
   );
   groups.push({ key: "storage", label: "存储", items: storageItems });
 
-  if (!preset) {
-    const sendOk = boolText(device.lampSendOk, "成功", "失败");
-    const lampItems = presentOnly([
-      { label: "下发是否成功", value: sendOk, tone: badValue(sendOk, "失败", "danger") },
-      { label: "最近灯效码", value: textValue(device.lampLastCode) },
-      { label: "当前灯效", value: textValue(device.lampEffect) },
-      { label: "亮灭", value: boolText(device.lampLit, "亮", "灭") },
-      { label: "灯色", value: textValue(device.lampColor) },
-      { label: "下发序号", value: numText(device.lampSeq) },
-    ]);
-    if (lampItems.length > 0) {
-      groups.push({ key: "lamp", label: "状态灯", advanced: true, items: lampItems });
-    }
+  const sendOk = boolText(device.lampSendOk, "成功", "失败");
+  const lampItems = presentOnly([
+    { label: "下发是否成功", value: sendOk, tone: badValue(sendOk, "失败", "danger") },
+    { label: "最近灯效码", value: textValue(device.lampLastCode) },
+    { label: "当前灯效", value: textValue(device.lampEffect) },
+    { label: "亮灭", value: boolText(device.lampLit, "亮", "灭") },
+    { label: "灯色", value: textValue(device.lampColor) },
+    { label: "下发序号", value: numText(device.lampSeq) },
+  ]);
+  if (lampItems.length > 0) {
+    groups.push({ key: "lamp", label: "状态灯", items: lampItems });
+  }
 
-    const screenOk = boolText(device.screenHeartbeatOk, "正常", "异常");
-    const missed = device.screenHbMissed ?? null;
-    const screenItems = presentOnly([
-      { label: "心跳应答", value: screenOk, tone: badValue(screenOk, "异常", "danger") },
-      { label: "距上次应答", value: numText(device.screenLastAckAgeMs, " ms") },
-      { label: "连续未应答次数", value: numText(missed), tone: missed !== null && missed > 0 ? "gold" : undefined },
-    ]);
-    if (screenItems.length > 0) {
-      groups.push({ key: "screen", label: "小屏", advanced: true, items: screenItems });
-    }
+  const screenOk = boolText(device.screenHeartbeatOk, "正常", "异常");
+  const missed = device.screenHbMissed ?? null;
+  const screenItems = presentOnly([
+    { label: "心跳应答", value: screenOk, tone: badValue(screenOk, "异常", "danger") },
+    { label: "距上次应答", value: numText(device.screenLastAckAgeMs, " ms") },
+    { label: "连续未应答次数", value: numText(missed), tone: missed !== null && missed > 0 ? "gold" : undefined },
+  ]);
+  if (screenItems.length > 0) {
+    groups.push({ key: "screen", label: "小屏", items: screenItems });
+  }
+
+  const audioPath = boolText(device.audioPathOk, "可用", "不可用");
+  const audioPlay = boolText(device.audioLastPlayOk, "成功", "失败");
+  const audioItems = presentOnly([
+    { label: "播报通路", value: audioPath, tone: badValue(audioPath, "不可用", "gold") },
+    { label: "最近播报", value: audioPlay, tone: badValue(audioPlay, "失败", "danger") },
+    { label: "播报结果码", value: textValue(device.audioLastPlayCode) },
+    { label: "耳机插入", value: boolText(device.audioHpPlugged, "已插入", "未插入") },
+  ]);
+  if (audioItems.length > 0) {
+    groups.push({ key: "audio", label: "音频", items: audioItems });
   }
 
   return groups;
@@ -606,6 +649,61 @@ const formatAgo = (iso: string | null): string => {
   return `${Math.floor(hour / 24)} 天前`;
 };
 
+/** 心跳快照 → 页面信号字段；没发的字段一律 null，由信号区按「没发就不显示」处理 */
+const statusFields = (status: DeviceStatus | null | undefined) => ({
+  cloudReachable: status?.cloud_reachable ?? null,
+  wifiSsid: status?.wifi.ssid ?? null,
+  wifiConnected: status?.wifi.connected ?? null,
+  storageFreeBytes: status?.storage_free_bytes ?? null,
+  storageTotalBytes: status?.storage_total_bytes ?? null,
+  boardMemAvailableMb: status?.board_mem_available_mb ?? null,
+  boardCpuLoadPct: status?.board_cpu_load_pct ?? null,
+  boardPlatform: status?.board_platform ?? null,
+  model: status?.model ?? null,
+  firmwareVersion: status?.firmware_version ?? null,
+  powerLastSessionClosed: status?.power_last_session_closed ?? null,
+  powerNormalOff: status?.power_normal_off ?? null,
+  powerForceOff: status?.power_force_off ?? null,
+  storageMounted: status?.storage_mounted ?? null,
+  storageReadonly: status?.storage_readonly ?? null,
+  lampSendOk: status?.lamp_send_ok ?? null,
+  lampLastCode: status?.lamp_last_code ?? null,
+  lampEffect: status?.lamp_effect ?? null,
+  lampSeq: status?.lamp_seq ?? null,
+  lampLit: status?.lamp_lit ?? null,
+  lampColor: status?.lamp_color ?? null,
+  screenHeartbeatOk: status?.screen_heartbeat_ok ?? null,
+  screenLastAckAgeMs: status?.screen_last_ack_age_ms ?? null,
+  screenHbMissed: status?.screen_hb_missed ?? null,
+  cameraNodeMap: status?.camera_node_map ?? null,
+  cameraOpenedLeft: status?.camera_opened_left ?? null,
+  cameraOpenedRight: status?.camera_opened_right ?? null,
+  audioPathOk: status?.audio_path_ok ?? null,
+  audioLastPlayOk: status?.audio_last_play_ok ?? null,
+  audioLastPlayCode: status?.audio_last_play_code ?? null,
+  audioHpPlugged: status?.audio_hp_plugged ?? null,
+  networkProvisionState: status?.network_provision_state ?? null,
+});
+
+/** 演示设备的心跳样例：让演示页也能看到全部信号分组；离线设备没有快照 */
+const mockStatusFor = (device: ManagedDevice): DeviceStatus | null => {
+  if (device.phase === "offline") return null;
+  const fault = device.phase === "fault";
+  return {
+    ...mockDeviceStatus,
+    device_id: device.id,
+    battery_pct: device.battery,
+    wifi: {
+      connected: device.rssi !== null,
+      ssid: device.rssi === null ? null : mockDeviceStatus.wifi.ssid,
+      rssi_dbm: device.rssi,
+    },
+    task_state: device.phase === "running" ? "recording" : fault ? "error" : "idle",
+    storage_readonly: fault,
+    last_seen: new Date().toISOString(),
+  };
+};
+
 /** 服务端 DeviceSummary → 页面视图模型；未接的字段保持空值，不拿演示数据顶替。 */
 const fromSummary = (summary: DeviceSummary): ManagedDevice => {
   const { status } = summary;
@@ -648,25 +746,7 @@ const fromSummary = (summary: DeviceSummary): ManagedDevice => {
               : (FAULT_TEXT[summary.runtime.reason] ?? "设备异常"))
         : undefined,
     faults,
-    cloudReachable: status?.cloud_reachable ?? null,
-    wifiSsid: status?.wifi.ssid ?? null,
-    storageFreeBytes: status?.storage_free_bytes ?? null,
-    storageTotalBytes: status?.storage_total_bytes ?? null,
-    boardMemAvailableMb: status?.board_mem_available_mb ?? null,
-    boardCpuLoadPct: status?.board_cpu_load_pct ?? null,
-    boardPlatform: status?.board_platform ?? null,
-    powerLastSessionClosed: status?.power_last_session_closed ?? null,
-    storageMounted: status?.storage_mounted ?? null,
-    storageReadonly: status?.storage_readonly ?? null,
-    lampSendOk: status?.lamp_send_ok ?? null,
-    lampLastCode: status?.lamp_last_code ?? null,
-    lampEffect: status?.lamp_effect ?? null,
-    lampSeq: status?.lamp_seq ?? null,
-    lampLit: status?.lamp_lit ?? null,
-    lampColor: status?.lamp_color ?? null,
-    screenHeartbeatOk: status?.screen_heartbeat_ok ?? null,
-    screenLastAckAgeMs: status?.screen_last_ack_age_ms ?? null,
-    screenHbMissed: status?.screen_hb_missed ?? null,
+    ...statusFields(status),
   };
 };
 
@@ -1499,14 +1579,6 @@ const SignalHead = styled("button")({
   },
 });
 
-const SignalSubHead = styled("div")({
-  padding: "7px 0 2px",
-  fontSize: 10.5,
-  fontWeight: 500,
-  letterSpacing: 0.4,
-  color: HUD.textDim,
-});
-
 const SignalTri = styled("span")<{ $open: boolean }>(({ $open }) => ({
   width: 0,
   height: 0,
@@ -1594,7 +1666,9 @@ export default function DevicePage() {
   const { notify } = useNotification();
   const feed = useDevicesFeed(!USE_MOCK);
   /** 演示模式的本地状态；真实模式由接口驱动 */
-  const [mockDevices, setMockDevices] = useState<ManagedDevice[]>(INITIAL_DEVICES);
+  const [mockDevices, setMockDevices] = useState<ManagedDevice[]>(() =>
+    INITIAL_DEVICES.map((device) => ({ ...device, ...statusFields(mockStatusFor(device)) })),
+  );
   const [mockSyncedAt, setMockSyncedAt] = useState(() => clock());
   const liveDevices = useMemo(
     () => (feed.devices ?? []).map(fromSummary),
@@ -1613,15 +1687,12 @@ export default function DevicePage() {
   const busy = USE_MOCK ? refreshing : feed.refreshing;
   /** 单路详情信号类别的展开状态；默认全部收起 */
   const [openSignals, setOpenSignals] = useState<Record<string, boolean>>({});
-  /** 计算板/相机/预览推流/电源通路默认收起，避免主状态被诊断项淹没 */
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const refreshTimer = useRef<number | null>(null);
   const pageRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     pageRef.current?.scrollTo({ top: 0 });
     setOpenSignals({});
-    setAdvancedOpen(false);
   }, [selectedId]);
 
   useEffect(
@@ -1720,8 +1791,6 @@ export default function DevicePage() {
           : "--";
 
     const signalGroups = signalGroupsFor(selected);
-    const mainSignalGroups = signalGroups.filter((group) => !group.advanced);
-    const advancedSignalGroups = signalGroups.filter((group) => group.advanced);
 
     const renderSignalRows = (group: SignalGroup) => (
       <SignalList>
@@ -1943,29 +2012,7 @@ export default function DevicePage() {
                 </InfoGrid>
 
                 <SignalGroups>
-                  {mainSignalGroups.map(renderSignalGroup)}
-                  {advancedSignalGroups.length > 0 && (
-                    <SignalGroup>
-                      <SignalHead
-                        type="button"
-                        aria-expanded={advancedOpen}
-                        onClick={() => setAdvancedOpen((prev) => !prev)}
-                      >
-                        <span>更多信号</span>
-                        <SignalTri $open={advancedOpen} />
-                      </SignalHead>
-                      {advancedOpen && (
-                        <div>
-                          {advancedSignalGroups.map((group) => (
-                            <div key={group.key}>
-                              <SignalSubHead>{group.label}</SignalSubHead>
-                              {renderSignalRows(group)}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </SignalGroup>
-                  )}
+                  {signalGroups.map(renderSignalGroup)}
                 </SignalGroups>
 
                 <PanelBottom>
