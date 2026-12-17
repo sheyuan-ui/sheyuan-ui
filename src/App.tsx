@@ -4,6 +4,7 @@ import { styled } from "@mui/material/styles";
 import theme, { HUD } from "./theme/theme";
 import AppBar from "./components/AppBar/AppBar";
 import VideoPanel, { type CameraEye } from "./components/VideoPanel/VideoPanel";
+import LiveFeed from "./components/VideoPanel/LiveFeed";
 import ViewerPanel from "./components/Viewer/ViewerPanel";
 import DevicePage from "./components/DeviceStatus/DevicePage";
 import PairingPage from "./components/Pairing/PairingPage";
@@ -54,6 +55,31 @@ const ViewerColumn = styled("div")(({ theme }) => ({
   minHeight: 0,
   borderLeft: `1px solid ${theme.palette.divider}`,
 }));
+
+/** 手部图：算法结果叠加在左目画面上，这里放左目实时流 */
+const HandStage = styled("div")({
+  position: "relative",
+  display: "flex",
+  flex: 1,
+  minWidth: 0,
+  minHeight: 0,
+  overflow: "hidden",
+});
+
+const HandTag = styled("span")({
+  position: "absolute",
+  top: 10,
+  left: 12,
+  zIndex: 6,
+  padding: "1px 8px",
+  borderRadius: 4,
+  border: `1px solid ${HUD.lineSoft}`,
+  backgroundColor: "rgba(4, 9, 15, 0.55)",
+  fontSize: 10.5,
+  letterSpacing: 0.8,
+  color: HUD.textDim,
+  pointerEvents: "none",
+});
 
 /** 无设备接入时的画面占位：保留左目 / 右目 / 手部图三块分区，明确告知无画面 */
 const EmptyEyes = styled("div")({
@@ -301,7 +327,19 @@ function AppContent({ role, onLogout }: AppContentProps) {
               />
             </VideoColumn>
             <ViewerColumn>
-              <ViewerPanel mode="手部图" />
+              {USE_MOCK || activeDeviceId === null ? (
+                <ViewerPanel mode="手部图" />
+              ) : (
+                <HandStage>
+                  <LiveFeed
+                    deviceId={activeDeviceId}
+                    eye="left"
+                    alt={`${activeDeviceId} 手部图（左目实时画面）`}
+                    demoSrc="/modules/main.png"
+                  />
+                  <HandTag>手部图</HandTag>
+                </HandStage>
+              )}
             </ViewerColumn>
           </MediaRow>
         ) : (
