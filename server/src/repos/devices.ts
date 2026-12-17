@@ -79,6 +79,18 @@ interface StatusRow {
   screen_heartbeat_ok: number | null;
   screen_last_ack_age_ms: number | null;
   screen_hb_missed: number | null;
+  camera_node_map: string | null;
+  camera_opened_left: number | null;
+  camera_opened_right: number | null;
+  camera_frame_ts_mono_ns: string | null;
+  camera_ts_source: string | null;
+  power_normal_off: number | null;
+  power_force_off: number | null;
+  audio_path_ok: number | null;
+  audio_last_play_ok: number | null;
+  audio_last_play_code: string | null;
+  audio_hp_plugged: number | null;
+  network_provision_state: string | null;
   last_seen: string;
   state_version: number;
   task_state_version: number;
@@ -129,6 +141,18 @@ function toStatus(row: StatusRow): DeviceStatus {
     screen_heartbeat_ok: toNullableBool(row.screen_heartbeat_ok),
     screen_last_ack_age_ms: row.screen_last_ack_age_ms,
     screen_hb_missed: row.screen_hb_missed,
+    camera_node_map: row.camera_node_map,
+    camera_opened_left: toNullableBool(row.camera_opened_left),
+    camera_opened_right: toNullableBool(row.camera_opened_right),
+    camera_frame_ts_mono_ns: row.camera_frame_ts_mono_ns,
+    camera_ts_source: row.camera_ts_source,
+    power_normal_off: toNullableBool(row.power_normal_off),
+    power_force_off: toNullableBool(row.power_force_off),
+    audio_path_ok: toNullableBool(row.audio_path_ok),
+    audio_last_play_ok: toNullableBool(row.audio_last_play_ok),
+    audio_last_play_code: row.audio_last_play_code,
+    audio_hp_plugged: toNullableBool(row.audio_hp_plugged),
+    network_provision_state: row.network_provision_state,
     last_seen: row.last_seen,
     state_version: row.state_version,
     task_state_version: row.task_state_version,
@@ -253,8 +277,13 @@ export class DeviceRepository {
              power_last_session_closed, storage_mounted, storage_readonly,
              lamp_send_ok, lamp_last_code, lamp_effect, lamp_seq, lamp_lit, lamp_color,
              screen_heartbeat_ok, screen_last_ack_age_ms, screen_hb_missed,
+             camera_node_map, camera_opened_left, camera_opened_right,
+             camera_frame_ts_mono_ns, camera_ts_source,
+             power_normal_off, power_force_off,
+             audio_path_ok, audio_last_play_ok, audio_last_play_code, audio_hp_plugged,
+             network_provision_state,
              last_seen, state_version, task_state_version, received_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (device_id) DO UPDATE SET
              model = excluded.model,
              firmware_version = excluded.firmware_version,
@@ -283,6 +312,18 @@ export class DeviceRepository {
              screen_heartbeat_ok = excluded.screen_heartbeat_ok,
              screen_last_ack_age_ms = excluded.screen_last_ack_age_ms,
              screen_hb_missed = excluded.screen_hb_missed,
+             camera_node_map = excluded.camera_node_map,
+             camera_opened_left = excluded.camera_opened_left,
+             camera_opened_right = excluded.camera_opened_right,
+             camera_frame_ts_mono_ns = excluded.camera_frame_ts_mono_ns,
+             camera_ts_source = excluded.camera_ts_source,
+             power_normal_off = excluded.power_normal_off,
+             power_force_off = excluded.power_force_off,
+             audio_path_ok = excluded.audio_path_ok,
+             audio_last_play_ok = excluded.audio_last_play_ok,
+             audio_last_play_code = excluded.audio_last_play_code,
+             audio_hp_plugged = excluded.audio_hp_plugged,
+             network_provision_state = excluded.network_provision_state,
              last_seen = excluded.last_seen,
              state_version = excluded.state_version,
              task_state_version = MAX(excluded.task_state_version, device_status.task_state_version),
@@ -318,6 +359,18 @@ export class DeviceRepository {
           fromNullableBool(status.screen_heartbeat_ok),
           status.screen_last_ack_age_ms,
           status.screen_hb_missed,
+          status.camera_node_map,
+          fromNullableBool(status.camera_opened_left),
+          fromNullableBool(status.camera_opened_right),
+          status.camera_frame_ts_mono_ns,
+          status.camera_ts_source,
+          fromNullableBool(status.power_normal_off),
+          fromNullableBool(status.power_force_off),
+          fromNullableBool(status.audio_path_ok),
+          fromNullableBool(status.audio_last_play_ok),
+          status.audio_last_play_code,
+          fromNullableBool(status.audio_hp_plugged),
+          status.network_provision_state,
           toIso(status.last_seen),
           status.state_version,
           status.task_state_version,

@@ -93,6 +93,23 @@ function optionalText(input: Record<string, unknown>, field: string): string | n
   return value;
 }
 
+/**
+ * 纳秒时间戳会超出 JS 安全整数范围：数字与整数字符串都收，按字符串原样保存。
+ * 设备发数字时精度可能已在 JSON 解析阶段丢失，需要精确值就发字符串。
+ */
+function optionalNanoInt(input: Record<string, unknown>, field: string): string | null {
+  const value = input[field];
+  if (isAbsent(value)) return null;
+  if (typeof value === "number") {
+    if (!Number.isInteger(value)) {
+      throw new HttpError("INVALID_ARGUMENT", `${field} 必须为整数`);
+    }
+    return String(value);
+  }
+  if (typeof value === "string" && /^-?\d+$/.test(value)) return value;
+  throw new HttpError("INVALID_ARGUMENT", `${field} 必须为整数或整数字符串`);
+}
+
 function readWifi(input: Record<string, unknown>): WifiStatus {
   const wifi = asObject(input.wifi ?? {}, "wifi");
   return {
@@ -168,6 +185,18 @@ export function parseHeartbeatStatus(
     screen_heartbeat_ok: optionalBool(input, "screen_heartbeat_ok"),
     screen_last_ack_age_ms: optionalInt(input, "screen_last_ack_age_ms", { min: 0 }),
     screen_hb_missed: optionalInt(input, "screen_hb_missed", { min: 0 }),
+    camera_node_map: optionalText(input, "camera_node_map"),
+    camera_opened_left: optionalBool(input, "camera_opened_left"),
+    camera_opened_right: optionalBool(input, "camera_opened_right"),
+    camera_frame_ts_mono_ns: optionalNanoInt(input, "camera_frame_ts_mono_ns"),
+    camera_ts_source: optionalText(input, "camera_ts_source"),
+    power_normal_off: optionalBool(input, "power_normal_off"),
+    power_force_off: optionalBool(input, "power_force_off"),
+    audio_path_ok: optionalBool(input, "audio_path_ok"),
+    audio_last_play_ok: optionalBool(input, "audio_last_play_ok"),
+    audio_last_play_code: optionalText(input, "audio_last_play_code"),
+    audio_hp_plugged: optionalBool(input, "audio_hp_plugged"),
+    network_provision_state: optionalText(input, "network_provision_state"),
     last_seen: input.last_seen === undefined ? nowIso() : isoStr(input, "last_seen"),
     state_version: stateVersion,
     // 老设备未发任务版本时退回全量版本，行为与改造前一致

@@ -2013,7 +2013,7 @@ export default function DevicePage() {
             <b>{counts.fault}</b> 故障
           </CountChip>
           <SummaryHint>
-            当前 {devices.length} 台 · 仅运行中设备可点进单台详情
+            当前 {devices.length} 台 · 在线设备可点进单台详情
           </SummaryHint>
         </SummaryRow>
 
@@ -2028,7 +2028,7 @@ export default function DevicePage() {
           <Grid>
             {devices.map((d) => {
             const meta = PHASE_META[d.phase];
-            const enterable = d.phase === "running";
+            const enterable = d.phase !== "offline";
             const wifi = d.rssi === null ? "--" : `${d.rssi} dBm`;
             const pendingText =
               d.pendingSize === "0"
