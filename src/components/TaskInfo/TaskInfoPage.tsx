@@ -5,7 +5,7 @@ import { useNotification } from "../../contexts/NotificationContext";
 import type { Role } from "../../api";
 import { isApiRequestError } from "../../api/errors";
 import { USE_MOCK } from "../../api/client";
-import { createJob, dispatchStartJob, fetchJobAttachments, fetchJobHistory } from "../../api/jobs";
+import { createJob, dispatchEndJob, dispatchStartJob, fetchJobAttachments, fetchJobHistory } from "../../api/jobs";
 import { fetchCommands } from "../../api/commands";
 import { fetchEvents, reviewEvent as reviewEventOnServer } from "../../api/events";
 import { loadSession } from "../../api/session";
@@ -940,6 +940,8 @@ interface RestoredTask {
   task: CurrentTask;
   names: Record<string, string>;
   commands: Record<string, string>;
+  /** 设备 → 该设备正在执行的任务编号；结束指令按设备各自的任务下发 */
+  jobIds: Record<string, string>;
   joinedAt: Record<string, number>;
   dispatchAt: number;
   elapsed: number;
@@ -1020,11 +1022,14 @@ function restoreCurrentTask(
 
   const names: Record<string, string> = {};
   const restoredCommands: Record<string, string> = {};
+  const jobIds: Record<string, string> = {};
   const joinedAt: Record<string, number> = {};
   for (const id of runningIds) {
     const startIso = deviceStart.get(id) as string;
     names[id] = `${localStamp(startIso).stamp}-${deviceNo(id)}`;
     joinedAt[id] = Math.max(0, Math.floor((Date.parse(startIso) - base) / 1000));
+    const job = deviceJob.get(id);
+    if (job) jobIds[id] = job.job_id;
   }
   const latestStart = new Map<string, Command>();
   for (const command of commands) {
@@ -1059,6 +1064,7 @@ function restoreCurrentTask(
     },
     names,
     commands: restoredCommands,
+    jobIds,
     joinedAt,
     dispatchAt,
     elapsed,
@@ -1472,9 +1478,15 @@ const TaskId = styled("div")({
   color: HUD.textDim,
 });
 
-const TimerBlock = styled("div")({
+const TimerRow = styled("div")({
   marginLeft: "auto",
   flexShrink: 0,
+  display: "flex",
+  alignItems: "flex-end",
+  gap: 12,
+});
+
+const TimerBlock = styled("div")({
   display: "flex",
   flexDirection: "column",
   alignItems: "flex-end",
@@ -1909,6 +1921,53 @@ const SmallBtn = styled("button")<{ $primary?: boolean; $danger?: boolean }>(
     };
   },
 );
+
+/** 结束任务的二次确认弹层 */
+const Overlay = styled("div")({
+  position: "fixed",
+  inset: 0,
+  zIndex: 1400,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  padding: 20,
+  backgroundColor: "rgba(2, 6, 12, 0.78)",
+});
+
+const Dialog = styled("div")({
+  display: "flex",
+  flexDirection: "column",
+  gap: 12,
+  width: "min(380px, 100%)",
+  padding: "18px 20px 16px",
+  border: `1px solid ${HUD.line}`,
+  borderRadius: 8,
+  backgroundColor: HUD.panel,
+  boxShadow: "0 24px 60px rgba(0, 0, 0, 0.6)",
+});
+
+const DialogTitle = styled("h3")({
+  margin: 0,
+  fontSize: 14,
+  fontWeight: 600,
+  letterSpacing: 0.4,
+  color: HUD.text,
+});
+
+const DialogText = styled("p")({
+  margin: 0,
+  fontSize: 12,
+  lineHeight: 1.8,
+  color: HUD.textDim,
+  "& b": { color: HUD.text, fontWeight: 500 },
+});
+
+const DialogActions = styled("div")({
+  display: "flex",
+  justifyContent: "flex-end",
+  gap: 8,
+  marginTop: 4,
+});
 
 /** 分组卡片上的“逐条复核”文字入口 */
 const ReviewLink = styled("button")({
@@ -2382,6 +2441,9 @@ export default function TaskInfoPage({
     enabled: !USE_MOCK,
   });
   const [submitting, setSubmitting] = useState(false);
+  /** 结束任务先弹确认，确认后逐台下发 end_job */
+  const [endConfirmOpen, setEndConfirmOpen] = useState(false);
+  const [ending, setEnding] = useState(false);
   /** 下发过程中附件上传的阶段提示，同时作为表单按钮文案 */
   const [uploadHint, setUploadHint] = useState<string | null>(null);
   const [mockEvents, setMockEvents] = useState<ReviewEvent[]>(() => INITIAL_EVENTS);
@@ -3095,6 +3157,55 @@ export default function TaskInfoPage({
     }
   };
 
+  const endCurrentTask = async () => {
+    if (ending) return;
+    if (USE_MOCK) {
+      setTask(createInitialTask(new Date()));
+      setDeviceTaskNames({});
+      setCommands({});
+      setJoinedAt({});
+      setOfflineAt({});
+      setDispatchAt(0);
+      setElapsed(0);
+      setSelectedDevice(null);
+      setEndConfirmOpen(false);
+      notify("已结束任务", "success");
+      return;
+    }
+
+    /** 每台设备按自己正在执行的任务下发；承接运行的设备属于更早的任务 */
+    const targets = task.deviceIds.flatMap((id) => {
+      const jobId = serverTask?.jobIds[id];
+      return jobId
+        ? [{ id, jobId, stateVersion: summaries.get(id)?.status?.state_version ?? 0 }]
+        : [];
+    });
+    if (targets.length === 0) {
+      notify("未取到设备所属任务，暂时无法结束，请刷新后重试", "error");
+      return;
+    }
+
+    setEnding(true);
+    try {
+      const results = await Promise.allSettled(
+        targets.map((item) => dispatchEndJob(item.id, item.stateVersion, item.jobId)),
+      );
+      const failed =
+        results.filter((result) => result.status === "rejected").length +
+        (task.deviceIds.length - targets.length);
+      historyReq.reload();
+      commandsReq.reload();
+      setEndConfirmOpen(false);
+      if (failed > 0) {
+        notify(`结束指令已下发，${failed}/${task.deviceIds.length} 台设备未成功`, "error");
+      } else {
+        notify(`已下发结束指令：${targets.map((item) => item.id).join("、")}`, "success");
+      }
+    } finally {
+      setEnding(false);
+    }
+  };
+
   return (
     <Page $hidden={hidden}>
       <Sidebar>
@@ -3153,10 +3264,22 @@ export default function TaskInfoPage({
                       </TaskNameRow>
                       <TaskId>{task.id}</TaskId>
                     </div>
-                    <TimerBlock>
-                      <span>运行时长</span>
-                      <b>{formatDuration(Math.max(0, elapsed - dispatchAt))}</b>
-                    </TimerBlock>
+                    <TimerRow>
+                      <TimerBlock>
+                        <span>运行时长</span>
+                        <b>{formatDuration(Math.max(0, elapsed - dispatchAt))}</b>
+                      </TimerBlock>
+                      {canOperate && (
+                        <SmallBtn
+                          type="button"
+                          $danger
+                          disabled={ending}
+                          onClick={() => setEndConfirmOpen(true)}
+                        >
+                          结束任务
+                        </SmallBtn>
+                      )}
+                    </TimerRow>
                   </TaskTop>
                   <MetaGrid>
                     <Meta><span>场区</span><b>{task.site}</b></Meta>
@@ -3900,6 +4023,30 @@ export default function TaskInfoPage({
           )}
         </ContentInner>
       </Content>
+
+      {endConfirmOpen && (
+        <Overlay onClick={() => !ending && setEndConfirmOpen(false)} role="presentation">
+          <Dialog
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="确认结束任务"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <DialogTitle>结束任务</DialogTitle>
+            <DialogText>
+              将向 <b>{task.deviceIds.join("、")}</b> 下发结束指令，设备停止录制后任务进入历史任务。
+            </DialogText>
+            <DialogActions>
+              <SmallBtn type="button" disabled={ending} onClick={() => setEndConfirmOpen(false)}>
+                取消
+              </SmallBtn>
+              <SmallBtn type="button" $danger disabled={ending} onClick={() => void endCurrentTask()}>
+                {ending ? "正在结束…" : "确认结束"}
+              </SmallBtn>
+            </DialogActions>
+          </Dialog>
+        </Overlay>
+      )}
 
       <AttachmentDialog attachment={preview} onClose={() => setPreview(null)} />
     </Page>

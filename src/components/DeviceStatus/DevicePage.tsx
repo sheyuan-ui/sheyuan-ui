@@ -12,6 +12,7 @@ import {
   type DeviceSummary,
 } from "../../api/useDevices";
 import { fetchEvents } from "../../api/events";
+import { fetchJob } from "../../api/jobs";
 import { useRequest } from "../../api/useRequest";
 import type {
   DeviceStateReason,
@@ -60,6 +61,7 @@ interface RecentEvent {
 
 /** 设备历史任务记录：详情页只展示最近三次 */
 interface TaskRecord {
+  sessionId?: string;
   /** 任务名称 = 下发时刻-设备号 */
   name: string;
   operator: string;
@@ -93,7 +95,6 @@ interface ManagedDevice {
   fault?: string;
   /** 以下字段来自服务端快照，仅真实数据源提供；演示设备由 HARDWARE 表兜底 */
   faults?: string[] | null;
-  hubReachable?: boolean | null;
   cloudReachable?: boolean | null;
   wifiSsid?: string | null;
   storageFreeBytes?: number | null;
@@ -219,7 +220,6 @@ interface HardwareReading {
   frameAge: string;
   fps: string;
   drop: string;
-  mgmt: string;
   inet: string;
   latency: string;
   firstFrame: string;
@@ -236,7 +236,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "0.3 s",
     fps: "30.0 fps",
     drop: "0.02%",
-    mgmt: "可达",
     inet: "可达",
     latency: "165 ms",
     firstFrame: "0.8 s",
@@ -251,7 +250,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "--",
     fps: "--",
     drop: "--",
-    mgmt: "可达",
     inet: "可达",
     latency: "--",
     firstFrame: "--",
@@ -266,7 +264,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "--",
     fps: "--",
     drop: "--",
-    mgmt: "不可达",
     inet: "不可达",
     latency: "--",
     firstFrame: "--",
@@ -281,7 +278,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "4.2 s",
     fps: "0 fps",
     drop: "--",
-    mgmt: "可达",
     inet: "不可达",
     latency: "--",
     firstFrame: "--",
@@ -298,7 +294,6 @@ const EMPTY_READING: HardwareReading = {
   frameAge: "--",
   fps: "--",
   drop: "--",
-  mgmt: "--",
   inet: "--",
   latency: "--",
   firstFrame: "--",
@@ -333,7 +328,6 @@ const readingFor = (device: ManagedDevice): HardwareReading => {
   if (preset) return preset;
   return {
     ...EMPTY_READING,
-    mgmt: reachText(device.hubReachable),
     inet: reachText(device.cloudReachable),
     free: formatStorage(device.storageFreeBytes, device.storageTotalBytes),
   };
@@ -423,7 +417,6 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
     items: [
       ...(ssid === "--" ? [] : [{ label: "Wi-Fi 名称", value: ssid }]),
       { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
-      { label: "管理服务可达", value: h.mgmt, tone: badValue(h.mgmt, "不可达", "gold") },
       { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
     ],
   });
@@ -488,7 +481,8 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
       value: h.free,
       tone: freePct !== null && freePct < 20 ? (freePct < 10 ? "danger" : "gold") : undefined,
     },
-    { label: "待上传量", value: device.pendingSize },
+    // 设备心跳与服务端都没有待上传量字段，真实模式不拿 0 顶替
+    { label: "待上传量", value: USE_MOCK ? device.pendingSize : "--" },
   ];
   if (preset) {
     const writeFails = readingNum(h.writeFails);
@@ -568,7 +562,7 @@ const FAULT_LABEL: Record<string, string> = {
   camera_lost: "相机断开",
   storage_fail: "存储故障",
   over_temp: "设备过热",
-  wifi_lost: "网络断开",
+  wifi_lost: "Wi-Fi 断开",
   battery_low: "电量过低",
   storage_low: "存储空间不足",
   self_test_failed: "自检失败",
@@ -654,7 +648,6 @@ const fromSummary = (summary: DeviceSummary): ManagedDevice => {
               : (FAULT_TEXT[summary.runtime.reason] ?? "设备异常"))
         : undefined,
     faults,
-    hubReachable: status?.hub_reachable ?? null,
     cloudReachable: status?.cloud_reachable ?? null,
     wifiSsid: status?.wifi.ssid ?? null,
     storageFreeBytes: status?.storage_free_bytes ?? null,
@@ -706,12 +699,16 @@ const stampOf = (iso: string): { stamp: string; start: string } => {
 };
 
 /** 服务端会话 → 最近任务记录行；评分与有效事件数取自会话自身，不推算 */
-const sessionRecords = (sessions: Session[]): TaskRecord[] =>
+const sessionRecords = (
+  sessions: Session[],
+  ownerByJob: ReadonlyMap<string, string>,
+): TaskRecord[] =>
   sessions.slice(0, 3).map((item) => {
     const at = stampOf(item.started_at);
     return {
-      name: `${at.stamp}-${item.device_id.split("-").pop() ?? item.device_id}`,
-      operator: item.operator_id,
+      sessionId: item.session_id,
+      name: `${at.stamp}-${item.device_id}`,
+      operator: ownerByJob.get(item.job_id) ?? "--",
       start: at.start,
       events: item.score.valid_event_count,
       score: item.score.value,
@@ -1405,6 +1402,14 @@ const EventsHead = styled("span")({
   fontWeight: 600,
   letterSpacing: 0.3,
   color: HUD.text,
+  "& > span": {
+    marginLeft: 8,
+    fontFamily: MONO,
+    fontSize: 10.5,
+    fontWeight: 400,
+    letterSpacing: 0.2,
+    color: HUD.textDim,
+  },
 });
 
 const EventList = styled("div")({
@@ -1539,10 +1544,11 @@ const SignalRow = styled("div")({
 
 const SessionTable = styled("table")(({ theme }) => ({
   width: "100%",
+  tableLayout: "fixed",
   borderCollapse: "collapse",
   fontVariantNumeric: "tabular-nums",
   "& th": {
-    padding: "7px 13px 6px",
+    padding: "7px 10px 6px",
     textAlign: "left",
     fontSize: 10.5,
     fontWeight: 500,
@@ -1550,15 +1556,26 @@ const SessionTable = styled("table")(({ theme }) => ({
     color: HUD.textDim,
     borderBottom: `1px solid ${theme.palette.divider}`,
     whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
   "& td": {
-    padding: "9px 13px",
+    padding: "9px 10px",
     fontSize: 11.5,
     letterSpacing: 0.3,
     color: HUD.text,
     borderBottom: `1px solid ${HUD.lineSoft}`,
     whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
+  // 任务名称吃掉剩余宽度，其余四列定宽；长内容省略，不再把表撑出面板
+  "& th:nth-of-type(2)": { width: 84 },
+  "& th:nth-of-type(3)": { width: 96 },
+  "& th:nth-of-type(4)": { width: 68 },
+  "& th:nth-of-type(5)": { width: 56 },
+  "& th:first-of-type, & td:first-of-type": { paddingLeft: 13 },
+  "& th:last-of-type, & td:last-of-type": { paddingRight: 13 },
   "& tbody tr:last-of-type td": { borderBottom: "none" },
   "& td.mono": { fontFamily: MONO, fontSize: 11, letterSpacing: 0.2 },
   "& td.num": { fontFamily: MONO, fontSize: 12, letterSpacing: 0.2 },
@@ -1632,18 +1649,34 @@ export default function DevicePage() {
       selectedId ? fetchDeviceSessions(selectedId, 20, signal) : Promise.resolve([]),
     { enabled: !USE_MOCK && selectedId !== null, key: selectedId ?? "" },
   );
+
+  const sessionList = sessionsReq.data ?? [];
+  /** 待复核与最近事件只算最近一次会话，旧任务的记录不再混在当前任务旁 */
+  const latestSessionId = sessionList[0]?.session_id ?? null;
+  const jobIds = sessionList.slice(0, 3).map((item) => item.job_id);
+  const ownersReq = useRequest(
+    (signal) =>
+      Promise.all(jobIds.map((jobId) => fetchJob(jobId, signal).catch(() => null))),
+    { enabled: !USE_MOCK && jobIds.length > 0, key: jobIds.join(",") },
+  );
   const pendingReq = useRequest(
     (signal) =>
       fetchEvents(
-        { device_id: selectedId as string, review: "pending", page_size: 1 },
+        { session_id: latestSessionId as string, review: "pending", page_size: 1 },
         signal,
       ),
-    { enabled: !USE_MOCK && selectedId !== null, key: `pending:${selectedId ?? ""}` },
+    {
+      enabled: !USE_MOCK && latestSessionId !== null,
+      key: `pending:${latestSessionId ?? ""}`,
+    },
   );
   const eventsReq = useRequest(
     (signal) =>
-      fetchEvents({ device_id: selectedId as string, page_size: 5 }, signal),
-    { enabled: !USE_MOCK && selectedId !== null, key: `events:${selectedId ?? ""}` },
+      fetchEvents({ session_id: latestSessionId as string, page_size: 5 }, signal),
+    {
+      enabled: !USE_MOCK && latestSessionId !== null,
+      key: `events:${latestSessionId ?? ""}`,
+    },
   );
 
   const handleRefresh = () => {
@@ -1670,13 +1703,21 @@ export default function DevicePage() {
   if (selected) {
     const canPreview = selected.phase === "running";
     const stale = selected.phase === "offline";
-    const sessionRows = USE_MOCK ? selected.sessions : sessionRecords(sessionsReq.data ?? []);
+    const ownerByJob = new Map<string, string>();
+    for (const job of ownersReq.data ?? []) {
+      if (job !== null) ownerByJob.set(job.job_id, job.owner_name);
+    }
+    const sessionRows = USE_MOCK ? selected.sessions : sessionRecords(sessionList, ownerByJob);
     const eventRows = USE_MOCK ? selected.recentEvents : recentEventRows(eventsReq.data?.items ?? []);
     const pendingText = USE_MOCK
       ? `${selected.reviewPending} 条`
-      : pendingReq.data
-        ? `${pendingReq.data.total} 条`
-        : "--";
+      : latestSessionId === null
+        ? sessionsReq.loading
+          ? "--"
+          : "0 条"
+        : pendingReq.data
+          ? `${pendingReq.data.total} 条`
+          : "--";
 
     const signalGroups = signalGroupsFor(selected);
     const mainSignalGroups = signalGroups.filter((group) => !group.advanced);
@@ -1858,7 +1899,7 @@ export default function DevicePage() {
                   </thead>
                   <tbody>
                     {sessionRows.slice(0, 3).map((s) => (
-                      <tr key={s.name}>
+                      <tr key={s.sessionId ?? s.name}>
                         <td className="mono">{s.name}</td>
                         <td>{s.operator}</td>
                         <td>{s.start}</td>
@@ -1929,7 +1970,12 @@ export default function DevicePage() {
 
                 <PanelBottom>
                   <EventsBlock>
-                    <EventsHead>最近事件</EventsHead>
+                    <EventsHead>
+                      最近事件
+                      {!USE_MOCK && sessionRows[0] !== undefined && (
+                        <span>{sessionRows[0].name}</span>
+                      )}
+                    </EventsHead>
                     {eventRows.length > 0 ? (
                       <EventList>
                         {eventRows.map((e) => (

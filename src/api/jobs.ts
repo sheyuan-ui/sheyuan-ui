@@ -42,6 +42,11 @@ export function fetchJobHistory(signal?: AbortSignal): Promise<JobHistoryData> {
   ]).then(([jobs, sessions]) => ({ jobs, sessions }));
 }
 
+/** 单个任务详情；用于按 job_id 取负责人等创建时固化的字段 */
+export function fetchJob(jobId: string, signal?: AbortSignal): Promise<Job> {
+  return request<Job>(API.job(encodeURIComponent(jobId)), { signal });
+}
+
 export function createJob(payload: CreateJobPayload): Promise<Job> {
   return request<Job>(API.jobs, { json: payload });
 }
@@ -49,6 +54,25 @@ export function createJob(payload: CreateJobPayload): Promise<Job> {
 /** 任务附件元数据（文件名/MIME/大小），供列表与预览展示 */
 export function fetchJobAttachments(jobId: string, signal?: AbortSignal): Promise<Upload[]> {
   return request<Upload[]>(API.jobAttachments(encodeURIComponent(jobId)), { signal });
+}
+
+/**
+ * 结束任务：设备核对 job_id 与正在执行的任务一致后停止录制。
+ * 不带任务状态版本前置条件，避免设备刚上报新状态时把结束指令拒掉。
+ */
+export function dispatchEndJob(
+  deviceId: string,
+  expectedStateVersion: number,
+  jobId: string,
+): Promise<Command> {
+  return request<Command>(API.commands, {
+    json: {
+      device_id: deviceId,
+      action: "end_job",
+      expected_state_version: expectedStateVersion,
+      job_id: jobId,
+    },
+  });
 }
 
 export function dispatchStartJob(
