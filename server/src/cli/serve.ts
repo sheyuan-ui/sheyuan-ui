@@ -1,4 +1,6 @@
 import { resolve } from "node:path";
+import { AlgorithmReceiver } from "../algorithm/receiver.ts";
+import { WS_TOPICS } from "../contracts/api.ts";
 import { migrate, openDatabase } from "../db/index.ts";
 import { createHelmetServer } from "../server/index.ts";
 
@@ -53,11 +55,29 @@ console.log(`信令通道：ws://${host}:${address.port}/ws/signal`);
 console.log(`数据库：${dbPath}`);
 console.log(`上传目录：${uploadDir}`);
 
+// 算法结果接收端：算法端作为 WebSocket Client 推送到此端口，结果转发到 hub 的 algorithm.result 主题
+let algorithm: AlgorithmReceiver | undefined;
+if (process.env.HELMET_HUB_ALGORITHM !== "off") {
+  const algorithmPort = Number(process.env.HELMET_HUB_ALGORITHM_PORT ?? 8765);
+  if (!Number.isInteger(algorithmPort) || algorithmPort < 0 || algorithmPort > 65_535) {
+    throw new Error(`HELMET_HUB_ALGORITHM_PORT 不合法：${process.env.HELMET_HUB_ALGORITHM_PORT ?? ""}`);
+  }
+  algorithm = new AlgorithmReceiver({
+    port: algorithmPort,
+    host: process.env.HELMET_HUB_ALGORITHM_HOST ?? "0.0.0.0",
+    logger: (message) => console.error(message),
+    onResult: (result) => app.hub.publish(WS_TOPICS.algorithmResult, result),
+  });
+  const algorithmAddress = await algorithm.start();
+  console.log(`算法结果接收：ws://${algorithmAddress.address}:${algorithmAddress.port}`);
+}
+
 let closing = false;
 async function shutdown(signal: string): Promise<void> {
   if (closing) return;
   closing = true;
   console.log(`收到 ${signal}，正在关闭…`);
+  await algorithm?.stop();
   await app.close();
   db.close();
   process.exit(0);

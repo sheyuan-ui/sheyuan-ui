@@ -10,6 +10,7 @@
   "scripts": {
     "migrate": "node src/cli/migrate.ts",
     "serve": "node src/cli/serve.ts",
+    "algorithm": "node src/cli/algorithm-receiver.ts",
     "dev": "node --watch-path=src src/cli/serve.ts",
     "test": "node --test",
     "typecheck": "tsc -p tsconfig.json",

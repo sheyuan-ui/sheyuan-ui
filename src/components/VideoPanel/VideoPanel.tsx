@@ -6,7 +6,36 @@ import { HUD } from "../../theme/theme";
 import ShotPanel from "../Hud/ShotPanel";
 import { useDetection } from "../../detect/useDetection";
 import { paintDetections } from "../../detect/overlay";
+import { useAlgorithmFrames } from "../../algo/useAlgorithmFrames";
+import { MsePlayer } from "../../player/mse";
+import { WhepDirectPlayer } from "../../player/whep";
+import { algoWsUrl, whepUrlTemplate } from "../../config/runtime";
 import type { Detection } from "../../detect/yolo";
+
+type Transport = "whep" | "mse" | "hls";
+
+/**
+ * 传输优先级：WHEP 直连板端 MediaMTX（延迟最低）→ MSE（go2rtc）→ HLS。
+ * VITE_STREAM_TRANSPORT 可强制指定 hls/mse/whep。
+ */
+function pickTransport(): Transport {
+  const mode = (import.meta.env.VITE_STREAM_TRANSPORT ?? "").trim().toLowerCase();
+  const hasWhep = whepUrlTemplate() !== "";
+  const hasMse = (import.meta.env.VITE_MSE_URL ?? "").trim() !== "";
+  if (mode === "hls") return "hls";
+  if (mode === "mse" && hasMse) return "mse";
+  if (mode === "whep" && hasWhep) return "whep";
+  if (hasWhep) return "whep";
+  if (hasMse) return "mse";
+  return "hls";
+}
+
+/** 失败时逐级降级，保证最终一定能出画面 */
+function nextTransport(current: Transport): Transport {
+  const hasMse = (import.meta.env.VITE_MSE_URL ?? "").trim() !== "";
+  if (current === "whep" && hasMse) return "mse";
+  return "hls";
+}
 
 export type CameraEye = "left" | "right";
 
@@ -190,10 +219,19 @@ function SbsLive({
   const leftCanvasRef = useRef<HTMLCanvasElement>(null);
   const rightCanvasRef = useRef<HTMLCanvasElement>(null);
   const [latency, setLatency] = useState<number | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [transport, setTransport] = useState<Transport>(pickTransport);
 
-  // T12 检测叠加：YOLOv8n 推理，结果叠加到左右目画布
+  // T12 检测叠加：默认关闭；VITE_DETECT=true 时启用 YOLOv8n 推理
+  const DETECT_ON = import.meta.env.VITE_DETECT === "true";
+  // 算法端检测框：默认开启，由板端算法结果推送；VITE_ALGO_OVERLAY=false 关闭
+  const ALGO_ON = (import.meta.env.VITE_ALGO_OVERLAY ?? "true") !== "false";
+  const algo = useAlgorithmFrames(algoWsUrl(), ALGO_ON);
+  const algoLatestRef = useRef(algo.latestRef);
+  algoLatestRef.current = algo.latestRef;
   const det = useDetection({
     modelUrl: import.meta.env.VITE_MODEL_URL || "/models/yolov8n.onnx",
+    enabled: DETECT_ON,
   });
   const detectionsRef = useRef<Detection[]>([]);
   const detectFnRef = useRef(det.detect);
@@ -207,15 +245,81 @@ function SbsLive({
   const stateOf = (eye: CameraEye): EyeState =>
     expanded === null ? "dual" : expanded === eye ? "expanded" : "collapsed";
 
-  // 单例播放器：HLS（低延迟），一个 <video> 解码一次，画布裁左右半
+  // 切换设备时重置传输方式，重新按优先级选择
+  useEffect(() => {
+    setTransport(pickTransport());
+  }, [deviceId]);
+
+  // 单例播放器：WHEP 直连板端 MediaMTX → 失败降级 MSE → 再降级 HLS
   useEffect(() => {
     const video = videoRef.current;
     if (video === null) return;
+    setLatency(null);
+
+    const failToNext = (message: string) => {
+      setLatency(null);
+      const next = nextTransport(transport);
+      if (next !== transport) setTransport(next);
+      else setNote(message);
+    };
+
+    if (transport === "whep") {
+      const tpl = whepUrlTemplate();
+      if (tpl !== "") {
+        setNote("WHEP · 连接中…");
+        const player = new WhepDirectPlayer({
+          url: tpl.replace("{deviceId}", encodeURIComponent(deviceId)),
+          video,
+          callbacks: {
+            onPhase: (phase) => {
+              if (phase === "live") setNote(null);
+              else if (phase === "stalled") setNote("WHEP · 断流，重连中…");
+            },
+            onStats: (stats) => {
+              if (stats.latencyMs !== null) setLatency(stats.latencyMs / 1000);
+            },
+            onFailure: (failure) => failToNext(`WHEP 失败：${failure.message}`),
+          },
+        });
+        void player.start();
+        return () => {
+          void player.stop();
+        };
+      }
+    }
+
+    const mseTpl = (import.meta.env.VITE_MSE_URL ?? "").trim();
+    if (transport === "mse" && mseTpl !== "") {
+      setNote("MSE · 连接中…");
+      const player = new MsePlayer({
+        url: mseTpl.replace("{deviceId}", encodeURIComponent(deviceId)),
+        video,
+        callbacks: {
+          onPhase: (phase) => {
+            if (phase === "live") {
+              setNote(null);
+            } else {
+              setLatency(null);
+              if (phase === "stalled") setNote("MSE · 断流");
+            }
+          },
+          onStats: (stats) => {
+            if (stats.latencyMs !== null) setLatency(stats.latencyMs / 1000);
+          },
+          onFailure: (failure) => failToNext(`MSE 失败：${failure.message}`),
+        },
+      });
+      void player.start();
+      return () => {
+        void player.stop();
+      };
+    }
+    setNote(null);
+
     const tpl = (import.meta.env.VITE_HLS_URL ?? "").trim();
     if (tpl === "") return;
     const url = tpl.replace("{deviceId}", encodeURIComponent(deviceId));
 
-    setLatency(null);
     let hls: Hls | null = null;
     let timer = 0;
 
@@ -272,7 +376,7 @@ function SbsLive({
       if (timer !== 0) window.clearInterval(timer);
       if (hls !== null) hls.destroy();
     };
-  }, [deviceId]);
+  }, [deviceId, transport]);
 
   // 绘制循环：仅在视频帧推进时重绘，两路取同一帧的左右半；
   // 每 ~333ms 对左半屏跑一次检测，结果叠加到左右目画布。
@@ -293,16 +397,25 @@ function SbsLive({
           paintHalf(leftCanvasRef.current, src, 0, 0, half, h);
           paintHalf(rightCanvasRef.current, src, half, 0, half, h);
 
-          // 检测框叠加（左半屏推理结果同时叠加到左右目，双目视差可忽略）
-          const boxes = detectionsRef.current;
-          if (boxes.length > 0) {
-            paintDetections(leftCanvasRef.current, boxes, half, h);
-            paintDetections(rightCanvasRef.current, boxes, half, h);
+          // 检测框叠加：优先用算法端结果（坐标与算法输入图一致），没有新鲜结果时回退本地推理
+          const algoFrame = algoLatestRef.current.current;
+          const fresh = algoFrame !== null && Date.now() - algoFrame.receivedAt <= 1500;
+          if (ALGO_ON && fresh && algoFrame.boxes.length > 0) {
+            const sw = algoFrame.imageWidth ?? half;
+            const sh = algoFrame.imageHeight ?? h;
+            paintDetections(leftCanvasRef.current, algoFrame.boxes, sw, sh);
+            paintDetections(rightCanvasRef.current, algoFrame.boxes, sw, sh);
+          } else if (DETECT_ON) {
+            const boxes = detectionsRef.current;
+            if (boxes.length > 0) {
+              paintDetections(leftCanvasRef.current, boxes, half, h);
+              paintDetections(rightCanvasRef.current, boxes, half, h);
+            }
           }
 
           // 抽帧推理：时间节流，避免抢占解码/渲染
           const now = performance.now();
-          if (now - lastDet >= DET_INTERVAL_MS) {
+          if (DETECT_ON && now - lastDet >= DET_INTERVAL_MS) {
             lastDet = now;
             detectFnRef.current(src, half, h, 0, 0);
           }
@@ -326,17 +439,35 @@ function SbsLive({
         <EyeLabel>右目</EyeLabel>
       </EyeCell>
       {latency !== null ? (
-        <ModeTag>HLS · 延迟 {latency.toFixed(1)}s</ModeTag>
+        <ModeTag>{transport.toUpperCase()} · 延迟 {latency.toFixed(1)}s</ModeTag>
+      ) : note !== null ? (
+        <ModeTag>{note}</ModeTag>
       ) : null}
-      <DetTag>
-        {det.error
-          ? "DET · 加载失败"
-          : !det.ready
-            ? "DET · 加载中…"
-            : det.running
-              ? "DET · 推理中"
-              : `DET · ${det.detections.length} 目标`}
-      </DetTag>
+      {ALGO_ON ? (
+        <DetTag>
+          {algo.status === "off"
+            ? "ALGO · 未配置"
+            : algo.status === "error"
+              ? "ALGO · 已断开"
+              : algo.status === "connecting"
+                ? "ALGO · 连接中…"
+                : algo.ageMs === null || algo.ageMs > 3000
+                  ? "ALGO · 等待帧"
+                  : algo.targets > 0
+                    ? `ALGO · ${algo.targets} 目标`
+                    : "ALGO · 无目标"}
+        </DetTag>
+      ) : DETECT_ON ? (
+        <DetTag>
+          {det.error
+            ? "DET · 加载失败"
+            : !det.ready
+              ? "DET · 加载中…"
+              : det.running
+                ? "DET · 推理中"
+                : `DET · ${det.detections.length} 目标`}
+        </DetTag>
+      ) : null}
     </>
   );
 }

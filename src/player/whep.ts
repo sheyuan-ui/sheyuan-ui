@@ -413,3 +413,236 @@ function failureMessage(reason: string | null): string | null {
       return null;
   }
 }
+
+export interface WhepDirectOptions {
+  /** WHEP 端点，如 http://10.42.0.1:8889/edge-01/whep（MediaMTX 原生 WebRTC） */
+  url: string;
+  video: HTMLVideoElement;
+  callbacks: PlayerCallbacks;
+  /** 等待 ICE 收集完成的上限，默认 1.5 秒 */
+  gatherTimeoutMs?: number;
+  /** 超过该时长没有新帧即判定断流，默认 3 秒 */
+  stallTimeoutMs?: number;
+}
+
+/**
+ * 直连 MediaMTX 的 WHEP 播放器（不经管理服务）。
+ * 板端 WebRTC 走这条：延迟约 0.2s，双目画布仍从同一个 <video> 取帧裁切。
+ */
+export class WhepDirectPlayer {
+  private readonly url: string;
+  private readonly video: HTMLVideoElement;
+  private readonly callbacks: PlayerCallbacks;
+  private readonly gatherTimeoutMs: number;
+  private readonly stallTimeoutMs: number;
+
+  private pc: RTCPeerConnection | null = null;
+  private stopped = false;
+  private phase: PlayerPhase = "idle";
+
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private watchdog: ReturnType<typeof setInterval> | null = null;
+  private frameHandle = 0;
+
+  private lastFramePerf: number | null = null;
+  private lastFrameWall: number | null = null;
+  private lastBytes = 0;
+  private lastBytesAt = 0;
+  private latencyMs: number | null = null;
+  private fps: number | null = null;
+  private kbps: number | null = null;
+  private width: number | null = null;
+  private height: number | null = null;
+
+  constructor(options: WhepDirectOptions) {
+    this.url = options.url;
+    this.video = options.video;
+    this.callbacks = options.callbacks;
+    this.gatherTimeoutMs = options.gatherTimeoutMs ?? 1_500;
+    this.stallTimeoutMs = options.stallTimeoutMs ?? 3_000;
+  }
+
+  async start(): Promise<void> {
+    if (this.stopped) return;
+    this.emitPhase("connecting");
+    try {
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      this.pc = pc;
+      pc.addTransceiver("video", { direction: "recvonly" });
+
+      pc.addEventListener("track", (event) => {
+        const stream = event.streams[0] ?? new MediaStream([event.track]);
+        this.video.srcObject = stream;
+        void this.video.play().catch(() => undefined);
+      });
+      pc.addEventListener("connectionstatechange", () => {
+        if (this.stopped) return;
+        const state = pc.connectionState;
+        if (state === "failed" || state === "closed") this.stall("连接已断开");
+        else if (state === "disconnected") this.stall("连接中断");
+      });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitIceGathering(pc, this.gatherTimeoutMs);
+
+      const local = pc.localDescription;
+      if (!local || !local.sdp) throw new Error("本地 SDP 生成失败");
+
+      const response = await fetch(this.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: local.sdp,
+      });
+      if (!response.ok) {
+        throw new Error(`WHEP 协商失败：HTTP ${response.status}`);
+      }
+      const answer = await response.text();
+      if (this.stopped) return;
+      await pc.setRemoteDescription({ type: "answer", sdp: answer });
+      this.startMetrics();
+      this.watchFrames();
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.clearTimers();
+    this.cancelFrames();
+    if (this.video.srcObject !== null) this.video.srcObject = null;
+    if (this.pc !== null) {
+      try {
+        this.pc.close();
+      } catch {
+        /* 已关闭时忽略 */
+      }
+      this.pc = null;
+    }
+    this.emitPhase("idle");
+  }
+
+  private startMetrics(): void {
+    this.statsTimer = setInterval(() => void this.collectStats(), 1_000);
+    this.watchdog = setInterval(() => {
+      if (this.phase !== "live" || this.lastFramePerf === null) return;
+      if (performance.now() - this.lastFramePerf > this.stallTimeoutMs) {
+        this.stall("画面已停止更新");
+      }
+    }, 500);
+  }
+
+  private watchFrames(): void {
+    const video = this.video as HTMLVideoElement & FrameVideoMethods;
+    if (typeof video.requestVideoFrameCallback !== "function") return;
+    const step = (now: number, meta: FrameMeta): void => {
+      if (this.stopped) return;
+      this.lastFramePerf = now;
+      this.lastFrameWall = Date.now();
+      const captured =
+        typeof meta.captureTime === "number" && meta.captureTime > 0
+          ? meta.captureTime
+          : meta.receiveTime;
+      if (typeof captured === "number" && captured > 0) {
+        this.latencyMs = Math.max(0, Math.min(60_000, now - captured));
+      } else {
+        // 没有绝对采集时间时，用抖动缓冲深度作为近似值
+        const buffered = this.video.buffered;
+        if (buffered.length > 0) {
+          const depth = buffered.end(buffered.length - 1) - this.video.currentTime;
+          if (Number.isFinite(depth)) this.latencyMs = Math.max(0, Math.round(depth * 1_000));
+        }
+      }
+      if (this.phase !== "live") this.emitPhase("live");
+      this.frameHandle = video.requestVideoFrameCallback?.(step) ?? 0;
+    };
+    this.frameHandle = video.requestVideoFrameCallback?.(step) ?? 0;
+  }
+
+  private async collectStats(): Promise<void> {
+    const pc = this.pc;
+    if (pc === null || this.stopped) return;
+    let report: RTCStatsReport;
+    try {
+      report = await pc.getStats();
+    } catch {
+      return;
+    }
+    const inbound = findInboundVideo(report);
+    if (inbound === null) return;
+
+    const now = performance.now();
+    if (typeof inbound.bytesReceived === "number") {
+      if (this.lastBytesAt > 0 && now > this.lastBytesAt) {
+        const bits = (inbound.bytesReceived - this.lastBytes) * 8;
+        const seconds = (now - this.lastBytesAt) / 1_000;
+        if (seconds > 0) this.kbps = Math.max(0, Math.round(bits / seconds / 1_000));
+      }
+      this.lastBytes = inbound.bytesReceived;
+      this.lastBytesAt = now;
+    }
+    if (typeof inbound.framesPerSecond === "number") this.fps = inbound.framesPerSecond;
+    if (typeof inbound.frameWidth === "number") this.width = inbound.frameWidth;
+    if (typeof inbound.frameHeight === "number") this.height = inbound.frameHeight;
+
+    this.callbacks.onStats({
+      latencyMs: this.latencyMs,
+      fps: this.fps,
+      kbps: this.kbps,
+      width: this.width,
+      height: this.height,
+      packetsLost: null,
+      lastFrameAt: this.lastFrameWall,
+    });
+  }
+
+  private stall(reason: string): void {
+    if (this.stopped || this.phase === "stalled" || this.phase === "failed") return;
+    this.callbacks.onFailure({ message: reason, code: null, reason: "stream_stalled" });
+    this.emitPhase("stalled");
+  }
+
+  private fail(error: unknown): void {
+    if (this.stopped) return;
+    this.clearTimers();
+    this.cancelFrames();
+    if (this.pc !== null) {
+      try {
+        this.pc.close();
+      } catch {
+        /* 忽略重复关闭 */
+      }
+      this.pc = null;
+    }
+    const message = error instanceof Error ? error.message : "WebRTC 播放失败";
+    this.callbacks.onFailure({ message, code: null, reason: "whep_failed" });
+    this.emitPhase("failed");
+  }
+
+  private emitPhase(phase: PlayerPhase): void {
+    this.phase = phase;
+    this.callbacks.onPhase(phase);
+  }
+
+  private clearTimers(): void {
+    if (this.statsTimer !== null) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+    if (this.watchdog !== null) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
+  }
+
+  private cancelFrames(): void {
+    if (this.frameHandle !== 0) {
+      (this.video as HTMLVideoElement & FrameVideoMethods).cancelVideoFrameCallback?.(
+        this.frameHandle,
+      );
+      this.frameHandle = 0;
+    }
+  }
+}

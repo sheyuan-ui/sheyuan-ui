@@ -7,10 +7,11 @@ api:
 rtsp:
   listen: ":8555"
 
-# Android 15 上 WebRTC 必然失败，留空即不启动
+# Android 15 上 WebRTC 必然失败（netlink 限制），留空即不启动
 webrtc:
   listen: ""
 
 streams:
-  # 留空 = 等待上游推流（start.sh 里 ffmpeg 推到 rtsp://127.0.0.1:8555/<device_id>）
-  edge-01:
+  # 从本机 MediaMTX 拉流（start.sh 里 ffmpeg 推到 rtsp://127.0.0.1:8554/<device_id>）
+  # MSE 走 /api/ws?src=edge-01，不依赖 netlink
+  edge-01: rtsp://127.0.0.1:8554/edge-01

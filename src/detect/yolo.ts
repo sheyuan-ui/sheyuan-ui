@@ -26,7 +26,7 @@ export interface Detection {
 export interface YoloConfig {
   /** 模型 URL，如 /models/yolov8n.onnx */
   modelUrl: string;
-  /** 模型输入边长，默认 320 */
+  /** 模型输入边长，默认 320（FP16 模型导出固定 320） */
   inputSize?: number;
   /** 置信度阈值，默认 0.4 */
   confThreshold?: number;

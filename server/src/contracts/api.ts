@@ -50,6 +50,8 @@ export const WS_TOPICS = {
   deviceEvents: "device.events",
   commandResult: "command.result",
   uploadProgress: "upload.progress",
+  /** 算法端融合结果（经 ws://host:8765 接入后由管理服务转发） */
+  algorithmResult: "algorithm.result",
 } as const;
 
 /** WebSocket 路径（T10）：/ws 单向推送事件，/ws/signal 双向信令 */

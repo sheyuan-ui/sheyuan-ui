@@ -143,3 +143,30 @@ repos.events.review(eventId, {
 8. **乐观锁**：`DeviceStatus.state_version` 较小的上报丢弃；`Session.score.version` 回退抛 `StaleVersionError`。
 9. **幂等**：写接口用 `idempotency.reserve/complete`，同键重放返回首次响应。
 10. **证据不覆盖**：人工复核只写 `review_*` 与 `event_review_log`，AI 判定与旧评分版本保留。
+
+## 算法结果接收（WebSocket Server）
+
+算法端（Chicken YOLO11n + MediaPipe）作为 Client 连接本服务，按 25～30 FPS 推送单条融合结果 JSON；
+这里只接收、解析、统计并转发到 `algorithm.result` 主题，不做 ACK、不做断线补传。
+
+单独启动接收端（不依赖数据库）：
+
+```bash
+npm run algorithm                                  # 默认 ws://0.0.0.0:8765
+HELMET_HUB_ALGORITHM_PORT=9000 npm run algorithm    # 换端口
+```
+
+随管理服务一起启动：`npm run serve` 会同时监听 `8765`，结果经 `/ws` 的 `algorithm.result`
+主题推给订阅方；设 `HELMET_HUB_ALGORITHM=off` 可关闭。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HELMET_HUB_ALGORITHM` | 开启 | 设为 `off` 时不启动接收端 |
+| `HELMET_HUB_ALGORITHM_PORT` | `8765` | 监听端口 |
+| `HELMET_HUB_ALGORITHM_HOST` | `0.0.0.0` | 监听地址 |
+
+消息上限 256 KiB，单条消息对应一条融合结果；联调日志每 5 秒输出一行：
+
+```
+[算法结果] 连接=1 累计=612 速率=30.4fps 帧号=222 解析错误=0 下游错误=0
+```

@@ -8,7 +8,7 @@ rtsp: true
 rtspTransports: [udp, multicast, tcp]
 rtspAddress: :8554
 
-# 如需 WebRTC/WHEP，把下面改为 true，并把 webrtcLocalUDPAddress 改成平板当前 IP
+# WebRTC/WHEP 在 Android 15 上不可用（netlink 限制），保持关闭
 webrtc: false
 webrtcAddress: :8889
 webrtcEncryption: false
@@ -16,10 +16,8 @@ webrtcLocalUDPAddress: 0.0.0.0:8189
 webrtcIPsFromInterfaces: false
 
 paths:
-  # 占位流：等 ffmpeg（或头盔）主动推 RTSP 到这个路径
-  # 路径名必须等于前端 device_id
-  edge-01:
-    source: publisher
+  # 允许任意推流路径：左右目分别为 {deviceId}-left / {deviceId}-right
+  all_others:
 
 hls: true
 hlsAddress: :8888
