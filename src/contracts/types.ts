@@ -82,6 +82,30 @@ export interface DeviceStatus {
   screen_last_ack_age_ms: number | null;
   /** 小屏：连续未应答次数 */
   screen_hb_missed: number | null;
+  /** 相机：设备节点与左右目归属 */
+  camera_node_map: string | null;
+  /** 相机：左目打开结果 */
+  camera_opened_left: boolean | null;
+  /** 相机：右目打开结果 */
+  camera_opened_right: boolean | null;
+  /** 相机：最近一帧时间戳（单调时钟 ns）；超出 JS 安全整数，按字符串原样保存 */
+  camera_frame_ts_mono_ns: string | null;
+  /** 相机：帧时间戳来源 */
+  camera_ts_source: string | null;
+  /** 电源：K1 长按 3 s 正常关机状态位 */
+  power_normal_off: boolean | null;
+  /** 电源：K1 按住 8 s 强制断电状态位（硬件直断，通常取不到） */
+  power_force_off: boolean | null;
+  /** 播报：通路是否可用 */
+  audio_path_ok: boolean | null;
+  /** 播报：最近一条播报是否成功 */
+  audio_last_play_ok: boolean | null;
+  /** 播报：最近一条播报结果码 */
+  audio_last_play_code: string | null;
+  /** 耳机是否插入 */
+  audio_hp_plugged: boolean | null;
+  /** 配网状态 */
+  network_provision_state: string | null;
   /** 设备上报时刻（UTC），用于离线判定与旧帧标记 */
   last_seen: ISODateTime;
   /** 乐观锁版本，每次状态变更 +1 */

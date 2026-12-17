@@ -141,8 +141,8 @@ ws://<现场机器 IP>:8080/ws
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | device_id | string | 设备标识 |
-| model | string | 型号 |
-| firmware_version | string | 固件版本 |
+| model | string | 型号；心跳/注册/`hello` 里缺省、空串或 `-10000` 均按未提供处理，沿用注册档案，都没登记时为 `unknown` |
+| firmware_version | string | 固件版本；取值口径同 `model` |
 | battery_pct | number \| null | 0–100，不可读为 `null` |
 | wifi | object | `connected`、`ssid`、`rssi_dbm`（可 null） |
 | hub_reachable | boolean | 已废弃：长连接可维持即视为可达，服务端一律存 `true`，不再参与故障判定 |
@@ -166,6 +166,18 @@ ws://<现场机器 IP>:8080/ws
 | screen_heartbeat_ok | boolean \| null | 小屏最近一次心跳应答是否正常 |
 | screen_last_ack_age_ms | number \| null | 距上次应答的毫秒数，≥ 0 |
 | screen_hb_missed | number \| null | 连续未应答次数，≥ 0 |
+| camera_node_map | string \| null | 相机设备节点与左右目归属 |
+| camera_opened_left | boolean \| null | 左目打开结果 |
+| camera_opened_right | boolean \| null | 右目打开结果 |
+| camera_frame_ts_mono_ns | string \| null | 最近一帧的单调时钟时间戳（ns）；超出 JS 安全整数，按字符串原样保存 |
+| camera_ts_source | string \| null | 帧时间戳来源 |
+| power_normal_off | boolean \| null | K1 长按 3 s 正常关机状态位 |
+| power_force_off | boolean \| null | K1 按住 8 s 强制断电状态位（硬件直断，通常取不到） |
+| audio_path_ok | boolean \| null | 播报通路是否可用 |
+| audio_last_play_ok | boolean \| null | 最近一条播报是否成功 |
+| audio_last_play_code | string \| null | 最近一条播报结果码 |
+| audio_hp_plugged | boolean \| null | 耳机是否插入 |
+| network_provision_state | string \| null | 配网状态 |
 | last_seen | ISO | 设备上报时刻 |
 | state_version | number | 任意状态变化的版本，用于心跳去重 |
 | task_state_version | number | 仅 `task_state` 变化时 +1，指令冲突校验依据 |
@@ -269,7 +281,7 @@ ws://<现场机器 IP>:8080/ws
 | GET | `/api/devices/:id` | viewer | — | DeviceSummary |
 | GET | `/api/devices/:id/status` | viewer | — | DeviceStatus 原始快照 |
 | GET | `/api/devices/:id/sessions?limit=` | viewer | limit 1–200 | Session[] |
-| POST | `/api/devices/register` | X-Device-Code | device_id、model、firmware_version、alias? | 201 首次 / 200 重复；按码自动绑定并配对；返回 server_time、heartbeat_interval_ms、offline_timeout_ms |
+| POST | `/api/devices/register` | X-Device-Code | device_id、model?、firmware_version?、alias? | 201 首次 / 200 重复；按码自动绑定并配对；`model` / `firmware_version` 缺省、空串或 `-10000` 按未提供处理，不覆盖已有档案；返回 server_time、heartbeat_interval_ms、offline_timeout_ms |
 | GET | `/api/device-codes` | admin | — | 设备码库（code、device_id、paired_at 等） |
 | POST | `/api/device-codes` | admin | code、device_id? | 201 登记（可只登记不绑定） |
 | DELETE | `/api/device-codes/:code` | admin | — | 吊销并断开绑定设备；不存在 404 |

@@ -74,13 +74,20 @@ erDiagram
 | `lamp_seq` | `NULL` 或 ≥ 0 |
 | `screen_heartbeat_ok` | `NULL` 或 0/1 |
 | `screen_last_ack_age_ms`、`screen_hb_missed` | `NULL` 或 ≥ 0 |
+| `camera_node_map`、`camera_ts_source` | TEXT，可空 |
+| `camera_opened_left`、`camera_opened_right` | `NULL` 或 0/1 |
+| `camera_frame_ts_mono_ns` | TEXT，可空；纳秒时间戳超出 JS 安全整数，按字符串原样保存 |
+| `power_normal_off`、`power_force_off` | `NULL` 或 0/1 |
+| `audio_path_ok`、`audio_last_play_ok`、`audio_hp_plugged` | `NULL` 或 0/1 |
+| `audio_last_play_code` | TEXT，可空 |
+| `network_provision_state` | TEXT，可空 |
 | `last_seen` | 设备上报时刻（UTC ISO） |
 | `state_version` | 全量状态版本，较小值写入被丢弃 |
 | `task_state_version` | 任务状态版本，只在 `task_state` 变化时 +1；指令下发的前置条件 |
 
 内部列 `received_at` 记录管理服务收到时刻；离线判定用 `last_seen` 与心跳阈值计算，不落库布尔值。
 
-设备侧必要信号由迁移 `0013` 加上，列约束与上表一致；`-10000` 哨兵在入库前就被解析成 `NULL`，库里不会出现该值。
+设备侧必要信号由迁移 `0013` 加上，相机 / 电源 / 播报 / 配网第二批信号由迁移 `0014` 加上，列约束与上表一致；`-10000` 哨兵在入库前就被解析成 `NULL`，库里不会出现该值。
 
 ### 3.2 任务
 

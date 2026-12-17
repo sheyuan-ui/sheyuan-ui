@@ -454,6 +454,66 @@ describe("T05 设备注册与心跳", () => {
     }
   });
 
+  test("交接心跳：空串固件版本按未提供处理，第二批信号按原样落库", async () => {
+    await registerDevice(ctx, "edge-handoff");
+    const client = await connect(ctx, "edge-handoff");
+    try {
+      client.send({
+        type: "heartbeat",
+        battery_pct: null,
+        wifi: { connected: false, ssid: null, rssi_dbm: null },
+        cloud_reachable: false,
+        task_state: "idle",
+        storage_free_bytes: 46613581824,
+        storage_total_bytes: 61334659072,
+        board_mem_available_mb: 7296,
+        board_cpu_load_pct: 23.5,
+        board_platform: "Embedfire LubanCat-5 V2",
+        firmware_version: "",
+        power_last_session_closed: false,
+        power_normal_off: -10000,
+        power_force_off: -10000,
+        storage_mounted: true,
+        storage_readonly: false,
+        screen_heartbeat_ok: false,
+        screen_last_ack_age_ms: 0,
+        screen_hb_missed: 0,
+        camera_node_map: "",
+        camera_opened_left: false,
+        camera_opened_right: false,
+        camera_frame_ts_mono_ns: -10000,
+        camera_ts_source: -10000,
+        audio_path_ok: -10000,
+        audio_last_play_ok: -10000,
+        audio_last_play_code: -10000,
+        audio_hp_plugged: -10000,
+        network_provision_state: -10000,
+        state_version: 304,
+        task_state_version: 50,
+      });
+      const repos = createRepositories(ctx.db);
+      await waitUntil(() => repos.devices.getStatus("edge-handoff")?.state_version === 304);
+
+      const status = await call(ctx.baseUrl, "/api/devices/edge-handoff/status");
+      assert.equal(status.data?.model, "SY-Helmet Edge");
+      assert.equal(status.data?.firmware_version, "v1.4.2");
+      assert.equal(status.data?.battery_pct, null);
+      assert.equal(status.data?.board_platform, "Embedfire LubanCat-5 V2");
+      assert.equal(status.data?.camera_node_map, "");
+      assert.equal(status.data?.camera_opened_left, false);
+      assert.equal(status.data?.camera_opened_right, false);
+      assert.equal(status.data?.camera_frame_ts_mono_ns, null);
+      assert.equal(status.data?.camera_ts_source, null);
+      assert.equal(status.data?.power_normal_off, null);
+      assert.equal(status.data?.power_force_off, null);
+      assert.equal(status.data?.audio_path_ok, null);
+      assert.equal(status.data?.audio_last_play_code, null);
+      assert.equal(status.data?.network_provision_state, null);
+    } finally {
+      await client.close();
+    }
+  });
+
   test("新字段类型非法：设备收到 INVALID_ARGUMENT", async () => {
     const client = await connect(ctx, "edge-04");
     try {

@@ -15,7 +15,7 @@ import { publishCommandResult } from "./command-events.ts";
 import { HttpError } from "./http-errors.ts";
 import type { Hub } from "./hub.ts";
 import { applyCommandResult, applyHeartbeat } from "./session-derive.ts";
-import { asObject, bool, enumOf, int, isoStr, str } from "./validate.ts";
+import { asObject, bool, DEVICE_NO_VALUE, enumOf, int, isoStr, strIfProvided } from "./validate.ts";
 
 /**
  * 设备心跳与指令回执的共用落库逻辑。
@@ -37,8 +37,6 @@ export const DEVICE_OUTCOMES: readonly CommandOutcome[] = ["completed", "rejecte
  * 设备侧《设备接口必要定义》的无值哨兵：不论声明类型都不是业务值，
  * 服务端一律按未提供处理，避免把 -10000 当成真实读数落库。
  */
-const DEVICE_NO_VALUE = -10000;
-
 function isAbsent(value: unknown): boolean {
   return value === undefined || value === null || value === DEVICE_NO_VALUE;
 }
@@ -157,10 +155,8 @@ export function parseHeartbeatStatus(
   }
   const status: DeviceStatus = {
     device_id: deviceId,
-    model: input.model === undefined ? fallback.model : str(input, "model"),
-    firmware_version: input.firmware_version === undefined
-      ? fallback.firmware_version
-      : str(input, "firmware_version"),
+    model: strIfProvided(input, "model") ?? fallback.model,
+    firmware_version: strIfProvided(input, "firmware_version") ?? fallback.firmware_version,
     battery_pct: optionalNumber(input, "battery_pct"),
     wifi: readWifi(input),
     // hub_reachable 已在 v1.1 废弃：能维持长连接即说明可达，一律按 true 处理，不参与故障判定

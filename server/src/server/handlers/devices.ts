@@ -12,7 +12,7 @@ import { requestFingerprint, withIdempotency } from "../idempotency.ts";
 import { deviceHasActiveTask } from "../session-derive.ts";
 import { queryInt } from "../query.ts";
 import type { Router } from "../router.ts";
-import { asObject, nullableStr, str } from "../validate.ts";
+import { asObject, nullableStr, str, strIfProvided } from "../validate.ts";
 
 function summaries(repos: Repositories, now: string = nowIso()): DeviceSummary[] {
   const statuses = new Map(repos.devices.listStatuses().map((status) => [status.device_id, status]));
@@ -83,8 +83,8 @@ export function registerDeviceRoutes(router: Router): void {
 
     const device = ctx.repos.devices.register(deviceId, {
       alias: nullableStr(input, "alias"),
-      model: str(input, "model"),
-      firmwareVersion: str(input, "firmware_version"),
+      model: strIfProvided(input, "model"),
+      firmwareVersion: strIfProvided(input, "firmware_version"),
     });
     // 注册即配对：码合法且未绑定时绑定到上报的设备号
     const paired = ctx.repos.devices.pairByDeviceCode(code.code, deviceId);

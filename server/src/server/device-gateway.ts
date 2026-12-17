@@ -18,7 +18,7 @@ import { HttpError, toErrorPayload } from "./http-errors.ts";
 import type { Hub } from "./hub.ts";
 import { abortSessionsOnDisconnect, deviceHasActiveTask } from "./session-derive.ts";
 import { ingestSummary } from "./summary-ingest.ts";
-import { asObject, enumOf, int, isoStr, nullableStr, str } from "./validate.ts";
+import { asObject, enumOf, int, isoStr, nullableStr, str, strIfProvided } from "./validate.ts";
 
 /** 握手超时：连上后 5 秒内必须发 hello */
 const HELLO_TIMEOUT_MS = 5_000;
@@ -245,8 +245,8 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
       }
     }
 
-    const model = nullableStr(input, "model");
-    const firmwareVersion = nullableStr(input, "firmware_version");
+    const model = strIfProvided(input, "model");
+    const firmwareVersion = strIfProvided(input, "firmware_version");
     if (model !== null || firmwareVersion !== null) {
       repos.devices.register(deviceId, {
         model,
