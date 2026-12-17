@@ -14,6 +14,8 @@ import {
 import { fetchEvents } from "../../api/events";
 import { fetchJob } from "../../api/jobs";
 import { useRequest } from "../../api/useRequest";
+import { useLiveStream } from "../../player/useLiveStream";
+import type { PlayerPhase } from "../../player/whep";
 import type {
   DeviceStateReason,
   DeviceStatus,
@@ -52,6 +54,14 @@ const CHANNEL_LABEL: Record<Channel, string> = {
   left: "左目",
   right: "右目",
   effect: "手部图",
+};
+
+const STREAM_PHASE_LABEL: Record<PlayerPhase, string> = {
+  idle: "未连接",
+  connecting: "连接中",
+  live: "已连接",
+  stalled: "信号中断",
+  failed: "不可用",
 };
 
 interface RecentEvent {
@@ -1359,6 +1369,14 @@ const VideoStage = styled("div")({
   },
 });
 
+const LiveVideo = styled("video")({
+  display: "block",
+  width: "100%",
+  height: "100%",
+  objectFit: "contain",
+  backgroundColor: "#04090f",
+});
+
 const VideoOverlay = styled("div")({
   position: "absolute",
   inset: 0,
@@ -1713,6 +1731,12 @@ export default function DevicePage() {
   );
 
   const selected = devices.find((d) => d.id === selectedId) ?? null;
+  /** 在线即可预览：空闲在线与运行中都开实时流，与首页和预览接口的口径一致 */
+  const canPreview =
+    selected !== null && (selected.phase === "running" || selected.phase === "online");
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const stream = useLiveStream(selected?.id ?? null, !USE_MOCK && canPreview, videoRef);
 
   /** 单台详情：任务记录、待复核数、最近事件都按设备回查服务端 */
   const sessionsReq = useRequest(
@@ -1772,7 +1796,6 @@ export default function DevicePage() {
   };
 
   if (selected) {
-    const canPreview = selected.phase === "running";
     const stale = selected.phase === "offline";
     const ownerByJob = new Map<string, string>();
     for (const job of ownersReq.data ?? []) {
@@ -1789,6 +1812,15 @@ export default function DevicePage() {
         : pendingReq.data
           ? `${pendingReq.data.total} 条`
           : "--";
+
+    const noPreview = (
+      <NoPreview>
+        <b>{selected.phase === "fault" ? "故障 · 无可用画面" : "离线 · 无可用画面"}</b>
+        <span>
+          {selected.phase === "fault" ? selected.fault : `最后帧 ${selected.videoAt}`}
+        </span>
+      </NoPreview>
+    );
 
     const signalGroups = signalGroupsFor(selected);
 
@@ -1870,83 +1902,109 @@ export default function DevicePage() {
             <Panel $area="video">
               <VideoBar>
                 <span className="title">单路预览</span>
-                <ChannelSwitch>
-                  <button
-                    type="button"
-                    className={channel === "left" ? "is-active" : undefined}
-                    onClick={() => setChannel("left")}
-                    disabled={!canPreview}
-                  >
-                    左目
-                  </button>
-                  <button
-                    type="button"
-                    className={channel === "right" ? "is-active" : undefined}
-                    onClick={() => setChannel("right")}
-                    disabled={!canPreview}
-                  >
-                    右目
-                  </button>
-                  <button
-                    type="button"
-                    className={channel === "effect" ? "is-active" : undefined}
-                    onClick={() => setChannel("effect")}
-                    disabled={!canPreview}
-                  >
-                    手部图
-                  </button>
-                </ChannelSwitch>
+                {USE_MOCK && (
+                  <ChannelSwitch>
+                    <button
+                      type="button"
+                      className={channel === "left" ? "is-active" : undefined}
+                      onClick={() => setChannel("left")}
+                      disabled={!canPreview}
+                    >
+                      左目
+                    </button>
+                    <button
+                      type="button"
+                      className={channel === "right" ? "is-active" : undefined}
+                      onClick={() => setChannel("right")}
+                      disabled={!canPreview}
+                    >
+                      右目
+                    </button>
+                    <button
+                      type="button"
+                      className={channel === "effect" ? "is-active" : undefined}
+                      onClick={() => setChannel("effect")}
+                      disabled={!canPreview}
+                    >
+                      手部图
+                    </button>
+                  </ChannelSwitch>
+                )}
               </VideoBar>
               <VideoStage>
-                {canPreview ? (
+                {USE_MOCK ? (
+                  canPreview ? (
+                    <>
+                      <img
+                        src={channel === "effect" ? "/modules/effect-hand.png" : "/modules/main.png"}
+                        alt={`${selected.id} ${CHANNEL_LABEL[channel]}预览`}
+                        draggable={false}
+                        style={{
+                          objectFit: channel === "effect" ? "contain" : "cover",
+                          transform:
+                            channel === "effect"
+                              ? "none"
+                              : `scale(1.06) translateX(${channel === "left" ? "-2.2%" : "2.2%"})`,
+                          filter: stale
+                            ? "grayscale(0.5) brightness(0.55)"
+                            : "saturate(1.05) contrast(1.04)",
+                        }}
+                      />
+                      <ChannelTag>
+                        {CHANNEL_LABEL[channel]} · 演示画面
+                      </ChannelTag>
+                      {stale && (
+                        <VideoOverlay>
+                          <b>已断开 · 非实时</b>
+                          <span>最后帧 {selected.videoAt}</span>
+                        </VideoOverlay>
+                      )}
+                    </>
+                  ) : (
+                    noPreview
+                  )
+                ) : canPreview ? (
                   <>
-                    <img
-                      src={channel === "effect" ? "/modules/effect-hand.png" : "/modules/main.png"}
-                      alt={`${selected.id} ${CHANNEL_LABEL[channel]}预览`}
-                      draggable={false}
-                      style={{
-                        objectFit: channel === "effect" ? "contain" : "cover",
-                        transform:
-                          channel === "effect"
-                            ? "none"
-                            : `scale(1.06) translateX(${channel === "left" ? "-2.2%" : "2.2%"})`,
-                        filter: stale
-                          ? "grayscale(0.5) brightness(0.55)"
-                          : "saturate(1.05) contrast(1.04)",
-                      }}
+                    <LiveVideo
+                      ref={videoRef}
+                      muted
+                      playsInline
+                      autoPlay
+                      aria-label={`${selected.id} 实时画面`}
                     />
-                    <ChannelTag>
-                      {CHANNEL_LABEL[channel]} · 演示画面
-                    </ChannelTag>
-                    {stale && (
+                    {stream.phase === "live" && <ChannelTag>实时画面</ChannelTag>}
+                    {(stream.phase === "idle" || stream.phase === "connecting") && (
+                      <NoPreview>
+                        <b>正在建立预览</b>
+                        <span>{selected.id} · 等待首帧</span>
+                      </NoPreview>
+                    )}
+                    {stream.phase === "stalled" && (
                       <VideoOverlay>
-                        <b>已断开 · 非实时</b>
-                        <span>最后帧 {selected.videoAt}</span>
+                        <b>信号中断</b>
+                        <span>正在尝试自动重连</span>
                       </VideoOverlay>
+                    )}
+                    {stream.phase === "failed" && (
+                      <NoPreview>
+                        <b>无实时画面</b>
+                        <span>{stream.failure?.message ?? "无法建立实时预览"}</span>
+                      </NoPreview>
                     )}
                   </>
                 ) : (
-                  <NoPreview>
-                    <b>
-                      {selected.phase === "fault"
-                        ? "故障 · 无可用画面"
-                        : selected.phase === "offline"
-                          ? "离线 · 无可用画面"
-                          : "空闲 · 无实时画面"}
-                    </b>
-                    <span>
-                      {selected.phase === "fault"
-                        ? selected.fault
-                        : selected.phase === "offline"
-                          ? `最后帧 ${selected.videoAt}`
-                          : "设备在线，但当前未执行任务"}
-                    </span>
-                  </NoPreview>
+                  noPreview
                 )}
               </VideoStage>
               <VideoFoot>
-                <span>低频截帧</span>
-                <b>{canPreview ? `帧 ${selected.videoAt}` : "无可用帧"}</b>
+                <span>{USE_MOCK ? "低频截帧" : "实时流"}</span>
+                <b>
+                  {USE_MOCK
+                    ? canPreview
+                      ? `帧 ${selected.videoAt}`
+                      : "无可用帧"
+                    : STREAM_PHASE_LABEL[stream.phase]}
+                </b>
               </VideoFoot>
             </Panel>
 
