@@ -23,12 +23,19 @@ export interface RequestContext {
   /** 验签后的请求身份；未认证为 null */
   auth: AuthUser | null;
   authService: AuthService;
+  /** 设备侧请求的鉴权结果：库内设备码与已绑定设备号（未绑定为 null） */
+  device?: DeviceCodeContext;
   /** 设备心跳与离线判定策略，注册/心跳响应按此告知设备 */
   devicePolicy: DevicePolicy;
   /** 预览协商网关；未配置时为占位实现，调用会明确报 media_gateway_unconfigured */
   mediaGateway: MediaGateway;
   /** 预览会话有效期（毫秒），超时未协商成功的记录会被判定失败 */
   previewTtlMs: number;
+}
+
+export interface DeviceCodeContext {
+  code: string;
+  deviceId: string | null;
 }
 
 export interface DevicePolicy {

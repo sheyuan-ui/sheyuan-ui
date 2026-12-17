@@ -17,6 +17,8 @@ export default defineConfig({
     // 管理服务默认监听 127.0.0.1:8080；同源请求由这里转发，避免开发时跨域
     proxy: {
       '/api': { target: 'http://127.0.0.1:8080', changeOrigin: true },
+      // 配对页用 /healthz 探测现场管理服务是否可达，必须同样转发
+      '/healthz': { target: 'http://127.0.0.1:8080', changeOrigin: true },
       '/ws': { target: 'ws://127.0.0.1:8080', ws: true },
     },
     watch: {

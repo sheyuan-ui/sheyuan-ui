@@ -1,12 +1,17 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
+import { fetchUploadContent } from "../../api/uploads";
 
 export interface Attachment {
   name: string;
-  /** 本地选择文件后生成的 object URL；演示附件没有 */
+  /** 本地选择文件后生成的 object URL，或服务端原文载入后的 object URL */
   url?: string;
   mime?: string;
+  /** 服务端 upload 编号；有值时按需拉取原文并生成 object URL */
+  fileId?: string;
+  /** 表单里刚选择的原始文件；真实模式下发前据此分块上传 */
+  file?: File;
 }
 
 type Kind = "image" | "pdf" | "other";
@@ -125,6 +130,9 @@ interface AttachmentDialogProps {
 }
 
 export default function AttachmentDialog({ attachment, onClose }: AttachmentDialogProps) {
+  const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
+  const [remoteState, setRemoteState] = useState<"idle" | "loading" | "failed">("idle");
+
   useEffect(() => {
     if (!attachment) return;
     const onKey = (e: KeyboardEvent) => {
@@ -134,8 +142,35 @@ export default function AttachmentDialog({ attachment, onClose }: AttachmentDial
     return () => window.removeEventListener("keydown", onKey);
   }, [attachment, onClose]);
 
+  /** 服务端附件按需取原文；组件关闭或换附件时释放 object URL */
+  useEffect(() => {
+    setRemoteUrl(null);
+    setRemoteState("idle");
+    if (!attachment || attachment.url !== undefined || !attachment.fileId) return;
+
+    let cancelled = false;
+    let created: string | null = null;
+    setRemoteState("loading");
+    fetchUploadContent(attachment.fileId)
+      .then((blob) => {
+        if (cancelled) return;
+        created = URL.createObjectURL(blob);
+        setRemoteUrl(created);
+        setRemoteState("idle");
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteState("failed");
+      });
+
+    return () => {
+      cancelled = true;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [attachment]);
+
   if (!attachment) return null;
   const kind = kindOf(attachment);
+  const url = attachment.url ?? remoteUrl ?? undefined;
 
   return (
     <Overlay onClick={onClose} role="presentation">
@@ -148,8 +183,8 @@ export default function AttachmentDialog({ attachment, onClose }: AttachmentDial
         <Head>
           <Name>{attachment.name}</Name>
           <Spacer />
-          {attachment.url && (
-            <Download href={attachment.url} download={attachment.name}>
+          {url && (
+            <Download href={url} download={attachment.name}>
               下载
             </Download>
           )}
@@ -158,17 +193,21 @@ export default function AttachmentDialog({ attachment, onClose }: AttachmentDial
           </Close>
         </Head>
         <Body>
-          {kind === "image" && attachment.url ? (
-            <img src={attachment.url} alt={attachment.name} />
-          ) : kind === "pdf" && attachment.url ? (
-            <iframe src={attachment.url} title={attachment.name} />
+          {kind === "image" && url ? (
+            <img src={url} alt={attachment.name} />
+          ) : kind === "pdf" && url ? (
+            <iframe src={url} title={attachment.name} />
           ) : (
             <Fallback>
               <b>{attachment.name}</b>
               <span>
-                {attachment.url
-                  ? "该类型暂不支持在线预览，可点击上方「下载」查看。"
-                  : "演示附件：本原型未包含文件内容，点击入口可打开此预览。"}
+                {remoteState === "loading"
+                  ? "正在从服务端载入附件…"
+                  : remoteState === "failed"
+                    ? "无法读取附件内容：文件可能尚未通过完整性校验或已被删除。"
+                    : url
+                      ? "该类型暂不支持在线预览，可点击上方「下载」查看。"
+                      : "演示附件：本原型未包含文件内容，点击入口可打开此预览。"}
               </span>
             </Fallback>
           )}

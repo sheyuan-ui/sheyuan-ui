@@ -1,6 +1,12 @@
-import type { Evaluability, Event, EventReview, ReviewConclusion } from "../contracts/types.ts";
+import type {
+  Evaluability,
+  Event,
+  EventReview,
+  Page,
+  ReviewConclusion,
+} from "../contracts/types.ts";
 import type { Db } from "../db/open.ts";
-import { ConflictError, NotFoundError } from "../db/errors.ts";
+import { ConflictError, NotFoundError, ValidationError } from "../db/errors.ts";
 import { isUniqueViolation } from "../db/sqlite-errors.ts";
 import { nowIso, toIso } from "../db/time.ts";
 import { withTransaction } from "../db/transaction.ts";
@@ -39,6 +45,15 @@ function toEvent(row: EventRow): Event {
       remark: row.review_remark,
     },
   };
+}
+
+export interface EventFilter {
+  session_id?: string;
+  /** 按会话关联的设备筛选，复核页一次取全设备的待复核 */
+  device_id?: string;
+  review?: ReviewConclusion;
+  page?: number;
+  page_size?: number;
 }
 
 export class EventRepository {
@@ -92,6 +107,50 @@ export class EventRepository {
       )
       .all(sessionId) as unknown as EventRow[];
     return rows.map(toEvent);
+  }
+
+  /** 复核页聚合查询：按最近事件倒序分页，可按会话/设备/复核结论过滤。 */
+  list(filter: EventFilter = {}): Page<Event> {
+    const page = filter.page ?? 1;
+    const pageSize = filter.page_size ?? 100;
+    if (!Number.isInteger(page) || page < 1) throw new ValidationError("page 必须为正整数");
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) {
+      throw new ValidationError("page_size 必须在 1–200 之间");
+    }
+
+    const join =
+      filter.device_id === undefined
+        ? "FROM event e"
+        : "FROM event e JOIN session s ON s.session_id = e.session_id";
+    const where: string[] = [];
+    const params: string[] = [];
+    if (filter.session_id !== undefined) {
+      where.push("e.session_id = ?");
+      params.push(filter.session_id);
+    }
+    if (filter.device_id !== undefined) {
+      where.push("s.device_id = ?");
+      params.push(filter.device_id);
+    }
+    if (filter.review !== undefined) {
+      where.push("e.review_conclusion = ?");
+      params.push(filter.review);
+    }
+    const whereSql = where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`;
+
+    const total = Number(
+      (this.db.prepare(`SELECT COUNT(*) AS n ${join}${whereSql}`).get(...params) as {
+        n: number;
+      }).n,
+    );
+    const rows = this.db
+      .prepare(
+        `SELECT e.* ${join}${whereSql}
+         ORDER BY e.utc DESC, e.event_id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, pageSize, (page - 1) * pageSize) as unknown as EventRow[];
+
+    return { items: rows.map(toEvent), page, page_size: pageSize, total };
   }
 
   countByReview(sessionId: string, conclusion: ReviewConclusion): number {

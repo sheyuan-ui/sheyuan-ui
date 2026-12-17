@@ -190,42 +190,66 @@ describe("三角色中间件", () => {
     assert.equal(read.status, 200);
 
     const write = await postJson(
-      "/api/devices/pair-code",
-      { device_id: "edge-auth-viewer" },
+      "/api/device-codes",
+      { code: "SY-HVIEW-0D7BED" },
       { token: viewer.access_token, idempotencyKey: "viewer-write-1" },
     );
     assert.equal(write.status, 403);
     assert.equal(write.body.code, "FORBIDDEN");
 
     const forbidden = auditsOf("auth.forbidden").find(
-      (entry) => entry.target_id === "POST /api/devices/pair-code",
+      (entry) => entry.target_id === "POST /api/device-codes",
     );
     assert.ok(forbidden);
     assert.equal(forbidden.actor_id, viewer.user.user_id);
     assert.equal(forbidden.actor_role, "viewer");
   });
 
-  test("operator 可写，业务审计继承验签身份", async () => {
+  test("operator 可写业务，但设备码库仅 admin 管理；配对审计继承验签身份", async () => {
     const operator = await login("op-a");
+    const admin = await login("admin-a");
 
-    const issued = await postJson(
-      "/api/devices/pair-code",
-      { device_id: "edge-auth-op" },
-      { token: operator.access_token, idempotencyKey: "op-pair-code-1" },
+    // 设备码等同设备钥匙：operator 不能登记设备码
+    const denied = await postJson(
+      "/api/device-codes",
+      { code: "SY-HAUTH-OP" },
+      { token: operator.access_token, idempotencyKey: "op-device-code-denied" },
     );
-    assert.equal(issued.status, 201);
-    const code = (issued.body.data as { code: string }).code;
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.code, "FORBIDDEN");
 
+    const created = await postJson(
+      "/api/device-codes",
+      { code: "SY-HAUTH-0D7BED" },
+      { token: admin.access_token, idempotencyKey: "admin-device-code-1" },
+    );
+    assert.equal(created.status, 201);
+
+    // 设备带码注册即自动配对（设备侧不需要人账号令牌）
+    const registered = await call("/api/devices/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-device-code": "SY-HAUTH-0D7BED" },
+      body: JSON.stringify({
+        device_id: "edge-auth-op",
+        model: "SY-Helmet Edge",
+        firmware_version: "v1.4.2",
+      }),
+    });
+    assert.equal(registered.status, 201);
+    assert.equal((registered.body.data as { pair_status: string }).pair_status, "paired");
+
+    // 配对端点保留人工修复：operator 可调用，审计记录验签身份
     const paired = await postJson(
       "/api/devices/pair",
-      { code, ip_address: "192.168.1.20" },
+      { device_code: "SY-HAUTH-0D7BED", device_id: "edge-auth-op", ip_address: "192.168.1.20" },
       { token: operator.access_token, idempotencyKey: "op-pair-1" },
     );
     assert.equal(paired.status, 200);
 
-    const entry = auditsOf("device.pair").find((item) => item.target_id === "edge-auth-op");
+    const entry = auditsOf("device.pair").find(
+      (item) => item.target_id === "edge-auth-op" && item.actor_id === operator.user.user_id,
+    );
     assert.ok(entry);
-    assert.equal(entry.actor_id, operator.user.user_id);
     assert.equal(entry.actor_role, "operator");
   });
 

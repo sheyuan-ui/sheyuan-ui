@@ -1,8 +1,27 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { keyframes, styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
 import { useNotification } from "../../contexts/NotificationContext";
 import type { Role } from "../../api";
+import { isApiRequestError } from "../../api/errors";
+import { USE_MOCK } from "../../api/client";
+import { createJob, dispatchEndJob, dispatchStartJob, fetchJobAttachments, fetchJobHistory } from "../../api/jobs";
+import { fetchCommands } from "../../api/commands";
+import { fetchEvents, reviewEvent as reviewEventOnServer } from "../../api/events";
+import { loadSession } from "../../api/session";
+import { uploadFile } from "../../api/uploads";
+import { displayState, useDevicesFeed } from "../../api/useDevices";
+import { useCommandResults } from "../../api/useCommandResults";
+import { useRequest } from "../../api/useRequest";
+import type {
+  Command,
+  CommandOutcome,
+  Event,
+  Job,
+  ReviewConclusion,
+  Session,
+} from "../../contracts/types";
+import AsyncState from "../AsyncState/AsyncState";
 import NewTaskForm, {
   type DeviceOption,
   type NewTaskInput,
@@ -184,6 +203,8 @@ interface StoredTaskState {
   elapsed: number;
   /** 最近一次下发时的 elapsed；任务计时从这一刻起算 */
   dispatchAt?: number;
+  /** 设备 → 本轮下发指令编号；只存编号，执行结果始终回查服务端 */
+  commands?: Record<string, string>;
   savedAt: number;
 }
 
@@ -231,6 +252,8 @@ interface HistoryTask {
 }
 
 /** 每台设备各自一条任务，任务名 = 下发时刻-设备号 */
+const EMPTY_HISTORY: HistoryTask[] = [];
+
 const INITIAL_HISTORY: HistoryTask[] = [
   {
     id: "T-20261119-002-01",
@@ -350,6 +373,8 @@ type Evaluable = "可评估" | "低置信" | "遮挡";
 
 interface ReviewEvent {
   id: string;
+  /** 服务端事件所属会话；演示事件没有 */
+  sessionId?: string;
   time: string;
   device: string;
   action: string;
@@ -357,8 +382,11 @@ interface ReviewEvent {
   evaluable: Evaluable;
   rule: string;
   clip: string;
-  ai: "违规" | "合规";
-  aiReason: string;
+  /** 仅演示事件有 AI 违规判定；真实事件只展示可评估性 */
+  ai?: "违规" | "合规";
+  aiReason?: string;
+  /** 真实事件的可评估性；有值时替代 AI 判定行 */
+  evaluability?: Evaluable;
   status: "待复核" | "已确认" | "已驳回" | "无法判定";
   reviewer: string;
   note: string;
@@ -397,6 +425,68 @@ const conclusionOf = (status: ReviewEvent["status"]): Conclusion | null =>
 
 const statusOf = (conclusion: Conclusion): ReviewEvent["status"] =>
   conclusion === "有效" ? "已确认" : conclusion === "无效" ? "已驳回" : "无法判定";
+
+/** 人工结论 → 服务端 review.conclusion；无法判定落到 supplemented */
+const serverConclusionOf = (conclusion: Conclusion): ReviewConclusion =>
+  conclusion === "有效" ? "confirmed" : conclusion === "无效" ? "rejected" : "supplemented";
+
+const EVALUABLE_LABEL: Record<Event["evaluability"], Evaluable> = {
+  evaluable: "可评估",
+  low_confidence: "低置信",
+  not_evaluable: "遮挡",
+};
+
+const REVIEW_STATUS_LABEL: Record<ReviewConclusion, ReviewEvent["status"]> = {
+  pending: "待复核",
+  confirmed: "已确认",
+  rejected: "已驳回",
+  supplemented: "无法判定",
+};
+
+/** 服务端事件 + 会话/任务上下文 → 复核列表行；缺上下文的字段留空，不拿演示值顶替。 */
+function reviewEventFrom(
+  event: Event,
+  sessions: Map<string, Session>,
+  jobs: Map<string, Job>,
+): ReviewEvent {
+  const session = sessions.get(event.session_id);
+  const job = session ? jobs.get(session.job_id) : undefined;
+  const device = session?.device_id ?? "未知设备";
+  const started = session ? localStamp(session.started_at) : null;
+  const startSec = (event.clip.start_ms / 1000).toFixed(1);
+  const endSec = (event.clip.end_ms / 1000).toFixed(1);
+  const evaluable = EVALUABLE_LABEL[event.evaluability];
+  return {
+    id: event.event_id,
+    sessionId: event.session_id,
+    time: localStamp(event.time.utc).startAt,
+    device,
+    action: event.action,
+    conf: event.confidence,
+    evaluable,
+    evaluability: evaluable,
+    rule: event.rule_id ?? "—",
+    clip: `${startSec}s – ${endSec}s`,
+    status: REVIEW_STATUS_LABEL[event.review.conclusion],
+    reviewer: event.review.reviewer_id ?? "",
+    note: event.review.remark ?? "",
+    taskId: job?.job_id ?? session?.job_id ?? "",
+    taskName: started ? `${started.stamp}-${deviceNo(device)}` : event.session_id,
+    batch: job?.batch_id ?? "--",
+    site: job?.location.farm_name || job?.farm_id || "--",
+    hall: job?.location.house_name || job?.house_id || "--",
+  };
+}
+
+function reviewEventsFrom(
+  events: Event[],
+  sessions: Session[],
+  jobs: Job[],
+): ReviewEvent[] {
+  const sessionMap = new Map(sessions.map((item) => [item.session_id, item]));
+  const jobMap = new Map(jobs.map((item) => [item.job_id, item]));
+  return events.map((event) => reviewEventFrom(event, sessionMap, jobMap));
+}
 
 const INITIAL_EVENTS: ReviewEvent[] = [
   {
@@ -664,8 +754,24 @@ function buildSessions(
   taskNames: Record<string, string>,
   recorded: Record<string, number>,
   operator: string,
+  live = false,
+  onlineById: Record<string, boolean> = {},
 ): SessionRow[] {
   return deviceIds.map((id, i) => {
+    if (live) {
+      /** 运行中必须是在线且已下发任务；设备离线时如实显示离线 */
+      return {
+        device: id,
+        taskName: taskNames[id] ?? id,
+        operator,
+        status: onlineById[id] === false ? "离线" : "运行中",
+        score: null,
+        grabs: 0,
+        valid: 0,
+        coverage: null,
+        recorded: recorded[id] ?? 0,
+      };
+    }
     const profile = scoreFor(id);
     return {
       device: id,
@@ -693,6 +799,276 @@ function buildHistorySessions(task: HistoryTask): SessionRow[] {
     coverage: task.score === null ? null : Math.max((task.coverage ?? 0) - i * 2, 0),
     recorded: durationToSeconds(task.duration),
   }));
+}
+
+const JOB_STATUS_LABEL: Record<Job["status"], string> = {
+  created: "待下发",
+  dispatched: "已下发",
+  running: "进行中",
+  paused: "已暂停",
+  completed: "已完成",
+  cancelled: "已取消",
+};
+
+const SESSION_STATUS_LABEL: Record<Session["status"], string> = {
+  active: "进行中",
+  ended: "已完成",
+  aborted: "已中止",
+};
+
+/** 指令执行结果：accepted 是服务端已受理、等待设备确认；timeout 由服务端超时改判 */
+const COMMAND_STATE_LABEL: Record<CommandOutcome, string> = {
+  accepted: "待设备确认",
+  completed: "设备已执行",
+  rejected: "设备已拒绝",
+  failed: "执行失败",
+  timeout: "超时未响应",
+};
+
+const COMMAND_STATE_TONE: Record<CommandOutcome, "ok" | "gold" | "danger" | "cyan" | "dim"> = {
+  accepted: "cyan",
+  completed: "ok",
+  rejected: "danger",
+  failed: "danger",
+  timeout: "gold",
+};
+
+/** UTC ISO → 页面用的本地日期、开始时间、任务名时间戳 */
+const localStamp = (iso: string) => {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) {
+    return { date: "--", startAt: "--", stamp: "--------" };
+  }
+  const startAt = `${pad2(at.getMonth() + 1)}-${pad2(at.getDate())} ${clock(at)}`;
+  return {
+    date: `${at.getFullYear()}-${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`,
+    startAt,
+    stamp: `${ymd(at)}-${clock(at).replace(":", "")}`,
+  };
+};
+
+const secondsBetween = (from: string, to: string) => {
+  const ms = Date.parse(to) - Date.parse(from);
+  return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : null;
+};
+
+const parseGeoInput = (text: string, accuracy: number | null = null) => {
+  if (!text.trim()) return null;
+  const [latRaw, lngRaw] = text.split(",");
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return {
+    lat,
+    lng,
+    accuracy_m: accuracy ?? 0,
+    source: accuracy === null ? ("manual" as const) : ("ipad_gps" as const),
+    captured_at: new Date().toISOString(),
+  };
+};
+
+const errorText = (error: unknown) =>
+  isApiRequestError(error) ? error.message : "请稍后重试";
+
+/** 服务端 Job/Session → 历史任务行；没有会话的任务也保留一行，设备列为空 */
+function historyFromJobs(jobs: Job[], sessions: Session[]): HistoryTask[] {
+  const rows: HistoryTask[] = [];
+  for (const job of jobs) {
+    const at = localStamp(job.created_at);
+    const site = job.location.farm_name || job.farm_id;
+    const hall = job.location.house_name || job.location.house_id;
+    const own = sessions.filter((s) => s.job_id === job.job_id);
+    const base = {
+      site,
+      hall,
+      batch: job.batch_id,
+      operator: job.owner_name,
+      date: at.date,
+      startAt: at.startAt,
+      attachments: job.attachment_ids,
+    };
+
+    if (own.length === 0) {
+      rows.push({
+        ...base,
+        id: job.job_id,
+        name: at.stamp,
+        deviceIds: [],
+        duration: "--",
+        score: null,
+        coverage: null,
+        status: JOB_STATUS_LABEL[job.status],
+      });
+      continue;
+    }
+
+    for (const session of own) {
+      const started = localStamp(session.started_at);
+      const elapsed = session.ended_at
+        ? secondsBetween(session.started_at, session.ended_at)
+        : null;
+      rows.push({
+        ...base,
+        id: `${job.job_id}:${session.session_id}`,
+        name: `${started.stamp}-${deviceNo(session.device_id)}`,
+        date: started.date,
+        startAt: started.startAt,
+        deviceIds: [session.device_id],
+        duration: elapsed === null ? "--" : formatDuration(elapsed),
+        score: session.score.value,
+        coverage:
+          session.score.coverage === null
+            ? null
+            : Math.round(session.score.coverage * 100),
+        status: SESSION_STATUS_LABEL[session.status],
+      });
+    }
+  }
+  return rows;
+}
+
+const LIVE_JOB_STATUSES: ReadonlySet<Job["status"]> = new Set([
+  "dispatched",
+  "running",
+  "paused",
+]);
+
+const SCENE_LABEL: Record<Job["scenario"], string> = { broiler: "肉鸡", layer: "蛋鸡" };
+
+/** 服务端还原出来的当前任务；elapsed/dispatchAt 与页面计时同一基准 */
+interface RestoredTask {
+  task: CurrentTask;
+  names: Record<string, string>;
+  commands: Record<string, string>;
+  /** 设备 → 该设备正在执行的任务编号；结束指令按设备各自的任务下发 */
+  jobIds: Record<string, string>;
+  joinedAt: Record<string, number>;
+  dispatchAt: number;
+  elapsed: number;
+}
+
+/**
+ * 服务端 Jobs/Sessions/Commands → 当前任务。
+ * 运行中的设备只认服务端 active 会话；start_job 尚在 accepted 且未过期的，
+ * 作为“下发中”占位到 TTL 结束（超时后服务端会把任务收尾）。
+ * 时间统一换算到“最早起点”的秒数，供页面沿用 elapsed/joinedAt/dispatchAt 三个计时基准。
+ */
+function restoreCurrentTask(
+  jobs: Job[],
+  sessions: Session[],
+  commands: Command[],
+  pairedIds: Set<string>,
+  now: number,
+): RestoredTask | null {
+  const live = jobs.filter((job) => LIVE_JOB_STATUSES.has(job.status));
+  if (live.length === 0) return null;
+  const liveById = new Map(live.map((job) => [job.job_id, job]));
+
+  const activeSessions = new Map<string, Session>();
+  for (const session of sessions) {
+    if (session.status !== "active") continue;
+    if (!liveById.has(session.job_id) || !pairedIds.has(session.device_id)) continue;
+    const prev = activeSessions.get(session.device_id);
+    if (!prev || prev.started_at < session.started_at) activeSessions.set(session.device_id, session);
+  }
+
+  /** 已下发、尚未回执的开始指令：只在有效期内占位，不做长期运行推断 */
+  const pendingStarts = new Map<string, Command>();
+  for (const command of commands) {
+    if (command.action !== "start_job" || !command.job_id) continue;
+    if (!liveById.has(command.job_id) || !pairedIds.has(command.device_id)) continue;
+    if (command.result.state !== "accepted") continue;
+    if (Date.parse(command.expires_at) <= now) continue;
+    const prev = pendingStarts.get(command.device_id);
+    if (!prev || prev.issued_at < command.issued_at) pendingStarts.set(command.device_id, command);
+  }
+
+  const deviceIds = [...new Set([...activeSessions.keys(), ...pendingStarts.keys()])].sort();
+  if (deviceIds.length === 0) return null;
+
+  /** 每台设备所属任务与起点：会话开始时间优先，其次待回执指令的签发时间 */
+  const deviceJob = new Map<string, Job>();
+  const deviceStart = new Map<string, string>();
+  for (const id of deviceIds) {
+    const session = activeSessions.get(id);
+    const pending = pendingStarts.get(id);
+    const job = liveById.get(session?.job_id ?? pending?.job_id ?? "");
+    if (!job) continue;
+    deviceJob.set(id, job);
+    deviceStart.set(id, session?.started_at ?? pending?.issued_at ?? job.created_at);
+  }
+  if (deviceStart.size === 0) return null;
+  const runningIds = [...deviceStart.keys()];
+
+  /** 表头取最近一次仍有设备在跑的任务；更早的任务算作承接运行 */
+  const anchor = runningIds
+    .map((id) => deviceJob.get(id))
+    .filter((job): job is Job => job !== undefined)
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
+
+  const t0 = Math.min(Date.parse(anchor.created_at), ...runningIds.map((id) => Date.parse(deviceStart.get(id) as string)));
+  const base = Number.isFinite(t0) ? t0 : now;
+  const elapsed = Math.max(0, Math.floor((now - base) / 1000));
+
+  /** 表头计时从本轮任务最早的设备开始，不含更早任务承接过来的时长 */
+  const anchorStart = Math.min(
+    ...runningIds
+      .filter((id) => deviceJob.get(id)?.job_id === anchor.job_id)
+      .map((id) => Date.parse(deviceStart.get(id) as string)),
+  );
+  const dispatchAt = Number.isFinite(anchorStart)
+    ? Math.max(0, Math.floor((anchorStart - base) / 1000))
+    : 0;
+
+  const names: Record<string, string> = {};
+  const restoredCommands: Record<string, string> = {};
+  const jobIds: Record<string, string> = {};
+  const joinedAt: Record<string, number> = {};
+  for (const id of runningIds) {
+    const startIso = deviceStart.get(id) as string;
+    names[id] = `${localStamp(startIso).stamp}-${deviceNo(id)}`;
+    joinedAt[id] = Math.max(0, Math.floor((Date.parse(startIso) - base) / 1000));
+    const job = deviceJob.get(id);
+    if (job) jobIds[id] = job.job_id;
+  }
+  const latestStart = new Map<string, Command>();
+  for (const command of commands) {
+    if (command.action !== "start_job" || !command.job_id) continue;
+    if (command.result.state === "rejected" || command.result.state === "failed") continue;
+    const job = deviceJob.get(command.device_id);
+    if (!job || job.job_id !== command.job_id) continue;
+    const prev = latestStart.get(command.device_id);
+    if (!prev || prev.issued_at < command.issued_at) latestStart.set(command.device_id, command);
+  }
+  for (const [id, command] of latestStart) restoredCommands[id] = command.command_id;
+
+  const anchorStamp = localStamp(anchor.created_at);
+  const geo = anchor.location.geo;
+  const dispatchIds = runningIds.filter((id) => deviceJob.get(id)?.job_id === anchor.job_id);
+
+  return {
+    task: {
+      id: anchor.job_id,
+      site: anchor.location.farm_name || anchor.farm_id,
+      hall: anchor.location.house_name || anchor.house_id,
+      scene: SCENE_LABEL[anchor.scenario],
+      batch: anchor.batch_id,
+      operator: anchor.owner_name,
+      date: anchorStamp.date,
+      location: geo ? `${geo.lat.toFixed(4)}, ${geo.lng.toFixed(4)}` : "未记录",
+      deviceIds: runningIds,
+      dispatchIds: dispatchIds.length > 0 ? dispatchIds : runningIds,
+      startAt: anchorStamp.startAt,
+      note: anchor.remark ?? "",
+      attachments: [],
+    },
+    names,
+    commands: restoredCommands,
+    jobIds,
+    joinedAt,
+    dispatchAt,
+    elapsed,
+  };
 }
 
 function exportCsv(task: HistoryTask) {
@@ -1102,9 +1478,15 @@ const TaskId = styled("div")({
   color: HUD.textDim,
 });
 
-const TimerBlock = styled("div")({
+const TimerRow = styled("div")({
   marginLeft: "auto",
   flexShrink: 0,
+  display: "flex",
+  alignItems: "flex-end",
+  gap: 12,
+});
+
+const TimerBlock = styled("div")({
   display: "flex",
   flexDirection: "column",
   alignItems: "flex-end",
@@ -1128,6 +1510,32 @@ const MetaGrid = styled("div")(({ theme }) => ({
   paddingTop: 12,
   borderTop: `1px solid ${theme.palette.divider}`,
 }));
+
+/** 下发回执：每台被下发设备一条，结果来自 command.result 推送或 GET 回查 */
+const CommandRow = styled("div")(({ theme }) => ({
+  display: "flex",
+  alignItems: "flex-start",
+  flexWrap: "wrap",
+  gap: "6px 10px",
+  marginTop: 12,
+  paddingTop: 12,
+  borderTop: `1px solid ${theme.palette.divider}`,
+}));
+
+const CommandRowLabel = styled("span")({
+  fontSize: 10,
+  letterSpacing: 1,
+  lineHeight: "18px",
+  color: HUD.textDim,
+  flexShrink: 0,
+});
+
+const CommandChips = styled("div")({
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 6,
+  minWidth: 0,
+});
 
 const Meta = styled("div")({
   display: "flex",
@@ -1514,6 +1922,53 @@ const SmallBtn = styled("button")<{ $primary?: boolean; $danger?: boolean }>(
   },
 );
 
+/** 结束任务的二次确认弹层 */
+const Overlay = styled("div")({
+  position: "fixed",
+  inset: 0,
+  zIndex: 1400,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  padding: 20,
+  backgroundColor: "rgba(2, 6, 12, 0.78)",
+});
+
+const Dialog = styled("div")({
+  display: "flex",
+  flexDirection: "column",
+  gap: 12,
+  width: "min(380px, 100%)",
+  padding: "18px 20px 16px",
+  border: `1px solid ${HUD.line}`,
+  borderRadius: 8,
+  backgroundColor: HUD.panel,
+  boxShadow: "0 24px 60px rgba(0, 0, 0, 0.6)",
+});
+
+const DialogTitle = styled("h3")({
+  margin: 0,
+  fontSize: 14,
+  fontWeight: 600,
+  letterSpacing: 0.4,
+  color: HUD.text,
+});
+
+const DialogText = styled("p")({
+  margin: 0,
+  fontSize: 12,
+  lineHeight: 1.8,
+  color: HUD.textDim,
+  "& b": { color: HUD.text, fontWeight: 500 },
+});
+
+const DialogActions = styled("div")({
+  display: "flex",
+  justifyContent: "flex-end",
+  gap: 8,
+  marginTop: 4,
+});
+
 /** 分组卡片上的“逐条复核”文字入口 */
 const ReviewLink = styled("button")({
   padding: 0,
@@ -1878,7 +2333,7 @@ function SessionTable({
                 </DeviceCell>
               </td>
               <td>{r.operator}</td>
-              <td><Tag $tone="ok">{r.status}</Tag></td>
+              <td><Tag $tone={r.status === "离线" ? "danger" : "ok"}>{r.status}</Tag></td>
               <td>
                 <ScoreCell $none={r.score === null}>
                   {r.score === null ? "--" : r.score.toFixed(1)}
@@ -1909,7 +2364,7 @@ interface TaskInfoPageProps {
   hidden?: boolean;
   /** 当前登录角色：viewer 只读，operator 可下发/复核，admin 另有顶部「设置」页 */
   role: Role;
-  /** 全局设备注册表；配对页连接成功后这里同步更新 */
+  /** 全局设备注册表；配对页配对成功后这里同步更新 */
   devices: DeviceOption[];
   /** 自增信号：变化时切到新建任务 */
   newTaskSignal?: number;
@@ -1918,17 +2373,35 @@ interface TaskInfoPageProps {
 export default function TaskInfoPage({
   hidden = false,
   role,
-  devices,
+  devices: registeredDevices,
   newTaskSignal,
 }: TaskInfoPageProps) {
   const { notify } = useNotification();
   const canOperate = role !== "viewer";
+  /** 真实模式用服务端设备列表；演示模式沿用全局注册表 */
+  const feed = useDevicesFeed(!USE_MOCK);
+  const devices = useMemo<DeviceOption[]>(() => {
+    if (USE_MOCK) return registeredDevices;
+    return (feed.devices ?? []).map((item) => ({
+      id: item.device_id,
+      alias: item.alias ?? undefined,
+      online: displayState(item) !== "offline",
+      paired: item.pair_status === "paired",
+      state: displayState(item),
+    }));
+  }, [registeredDevices, feed.devices]);
+  const summaries = useMemo(
+    () => new Map((feed.devices ?? []).map((item) => [item.device_id, item])),
+    [feed.devices],
+  );
   /** 已配对设备集合：运行任务只能挂在已配对设备上，未配对的存档任务视为失效 */
   const pairedIds = useMemo(
     () => new Set(devices.filter((d) => d.paired).map((d) => d.id)),
     [devices],
   );
   const [boot] = useState(() => {
+    // 演示模式没有服务端可回查，才用本地快照还原；真实模式以 Jobs/Sessions/Commands 为准
+    if (!USE_MOCK) return null;
     const stored = loadTaskState();
     if (!stored) return null;
     const ids = stored.task.deviceIds.filter((id) => pairedIds.has(id));
@@ -1947,8 +2420,54 @@ export default function TaskInfoPage({
   const [startedAt] = useState(() => new Date());
   const [tab, setTab] = useState<TaskTab>("current");
   const [task, setTask] = useState<CurrentTask>(() => boot?.task ?? createInitialTask(startedAt));
-  const [history] = useState<HistoryTask[]>(INITIAL_HISTORY);
-  const [events, setEvents] = useState<ReviewEvent[]>(INITIAL_EVENTS);
+  const historyReq = useRequest(
+    async (signal) => {
+      const data = await fetchJobHistory(signal);
+      return {
+        tasks: historyFromJobs(data.jobs.items, data.sessions.items),
+        sessions: data.sessions.items,
+        jobs: data.jobs.items,
+      };
+    },
+    { enabled: !USE_MOCK },
+  );
+  const history = USE_MOCK ? INITIAL_HISTORY : (historyReq.data?.tasks ?? EMPTY_HISTORY);
+  /** 复核页聚合读最近 200 条事件；服务端返回后按会话/任务补设备与场区上下文 */
+  const eventsReq = useRequest((signal) => fetchEvents({ page_size: 200 }, signal), {
+    enabled: !USE_MOCK,
+  });
+  /** 最近 200 条指令：还原当前任务设备与会话、以及刷新后仍可回查的 command_id */
+  const commandsReq = useRequest((signal) => fetchCommands({ limit: 200 }, signal), {
+    enabled: !USE_MOCK,
+  });
+  const [submitting, setSubmitting] = useState(false);
+  /** 结束任务先弹确认，确认后逐台下发 end_job */
+  const [endConfirmOpen, setEndConfirmOpen] = useState(false);
+  const [ending, setEnding] = useState(false);
+  /** 下发过程中附件上传的阶段提示，同时作为表单按钮文案 */
+  const [uploadHint, setUploadHint] = useState<string | null>(null);
+  const [mockEvents, setMockEvents] = useState<ReviewEvent[]>(() => INITIAL_EVENTS);
+  /** 刚保存的复核结论先覆盖到列表，等服务端再次返回同一条时以服务端为准 */
+  const [eventOverrides, setEventOverrides] = useState<Record<string, ReviewEvent>>({});
+  const realEvents = useMemo(
+    () =>
+      historyReq.data && eventsReq.data
+        ? reviewEventsFrom(
+            eventsReq.data.items,
+            historyReq.data.sessions,
+            historyReq.data.jobs,
+          )
+        : [],
+    [historyReq.data, eventsReq.data],
+  );
+  const events = useMemo(
+    () =>
+      USE_MOCK
+        ? mockEvents
+        : realEvents.map((event) => eventOverrides[event.id] ?? event),
+    [mockEvents, realEvents, eventOverrides],
+  );
+  const [savingReview, setSavingReview] = useState(false);
   const [elapsed, setElapsed] = useState(() =>
     boot
       ? boot.elapsed + Math.max(0, Math.floor((Date.now() - boot.savedAt) / 1000))
@@ -1969,6 +2488,10 @@ export default function TaskInfoPage({
   const [deviceTaskNames, setDeviceTaskNames] = useState<Record<string, string>>(
     () => boot?.names ?? {},
   );
+  /** 设备 → 本轮下发指令编号；执行结果通过 command.result 订阅与回查获得 */
+  const [commands, setCommands] = useState<Record<string, string>>(
+    () => boot?.commands ?? {},
+  );
   const [selectedHistory, setSelectedHistory] = useState<HistoryTask | null>(null);
   const [filterSite, setFilterSite] = useState("全部场区");
   const [filterBatch, setFilterBatch] = useState("");
@@ -1984,8 +2507,150 @@ export default function TaskInfoPage({
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
   /** 当前查看评分的设备；未选时取第一台 */
   const [selectedDevice, setSelectedDevice] = useState<string | null>(null);
-  /** 每次进入新建任务都重建表单，默认参与设备取当前在线已连接设备 */
+  /** 每次进入新建任务都重建表单，默认参与设备取当前在线已配对设备 */
   const [formKey, setFormKey] = useState(0);
+
+  /** 只追踪仍在本轮任务里的设备；设备被移除后自动停止回查 */
+  const trackedCommands = useMemo(
+    () =>
+      Object.entries(commands)
+        .filter(([deviceId]) => task.deviceIds.includes(deviceId))
+        .map(([device_id, command_id]) => ({ device_id, command_id })),
+    [commands, task.deviceIds],
+  );
+  const commandFeed = useCommandResults(!USE_MOCK && trackedCommands.length > 0, trackedCommands);
+
+  /** 演示模式：等首帧配对设备到位再回放本地快照，避免存档任务被当成已失效 */
+  const restoredRef = useRef(USE_MOCK);
+  useEffect(() => {
+    if (!USE_MOCK || restoredRef.current) return;
+    if (feed.devices === null) return;
+    restoredRef.current = true;
+    const stored = loadTaskState();
+    if (!stored) return;
+    const ids = stored.task.deviceIds.filter((id) => pairedIds.has(id));
+    if (ids.length === 0) return;
+    const dispatchIds = (stored.task.dispatchIds ?? ids).filter((id) => ids.includes(id));
+    setTask({
+      ...stored.task,
+      deviceIds: ids,
+      dispatchIds: dispatchIds.length > 0 ? dispatchIds : ids,
+    });
+    setDeviceTaskNames(stored.names);
+    setCommands(stored.commands ?? {});
+    setJoinedAt(stored.joinedAt);
+    setOfflineAt(stored.offlineAt);
+    setDispatchAt(stored.dispatchAt ?? stored.elapsed);
+    setElapsed(
+      stored.elapsed + Math.max(0, Math.floor((Date.now() - stored.savedAt) / 1000)),
+    );
+  }, [feed.devices, pairedIds]);
+
+  /**
+   * 真实模式当前任务从服务端还原：只认 active 会话与有效期内待回执的下发。
+   * 每次服务端回报都对齐一次；服务端会话结束、任务完成后清空页面任务与计时。
+   */
+  const serverTask = useMemo(
+    () =>
+      USE_MOCK || !historyReq.data || !commandsReq.data
+        ? null
+        : restoreCurrentTask(
+            historyReq.data.jobs,
+            historyReq.data.sessions,
+            commandsReq.data,
+            pairedIds,
+            Date.now(),
+          ),
+    [historyReq.data, commandsReq.data, pairedIds],
+  );
+  const appliedServerJobRef = useRef<string | null>(null);
+  /** 刚下发、尚未被服务端回报确认的任务；15 秒内忽略旧任务的回包，避免页面闪回 */
+  const dispatchGuardRef = useRef<{ jobId: string; at: number } | null>(null);
+  useEffect(() => {
+    if (USE_MOCK) return;
+    if (serverTask === null) {
+      const guard = dispatchGuardRef.current;
+      if (guard && guard.jobId === task.id && Date.now() - guard.at < 15_000) return;
+      dispatchGuardRef.current = null;
+      if (task.deviceIds.length === 0) return;
+      appliedServerJobRef.current = null;
+      setTask(createInitialTask(new Date()));
+      setDeviceTaskNames({});
+      setCommands({});
+      setJoinedAt({});
+      setOfflineAt({});
+      setDispatchAt(0);
+      setElapsed(0);
+      return;
+    }
+
+    const guard = dispatchGuardRef.current;
+    if (guard && guard.jobId !== serverTask.task.id) {
+      // 旧任务的回包先到：等新任务确认，避免刚下发就被旧任务覆盖
+      if (Date.now() - guard.at < 15_000) return;
+      dispatchGuardRef.current = null;
+    } else if (guard) {
+      dispatchGuardRef.current = null;
+    }
+
+    appliedServerJobRef.current = serverTask.task.id;
+    setTask((prev) => ({
+      ...serverTask.task,
+      attachments: prev.id === serverTask.task.id ? prev.attachments : [],
+    }));
+    setDeviceTaskNames(serverTask.names);
+    setCommands(serverTask.commands);
+    setJoinedAt(serverTask.joinedAt);
+    setOfflineAt((prev) => {
+      const next: Record<string, number> = {};
+      serverTask.task.deviceIds.forEach((id) => {
+        if (prev[id] !== undefined) next[id] = prev[id];
+      });
+      return next;
+    });
+    setDispatchAt(serverTask.dispatchAt);
+    setElapsed(serverTask.elapsed);
+  }, [serverTask, task.id, task.deviceIds.length]);
+
+  /** 还原任务的附件元数据；原文在预览时按需下载 */
+  const restoredAttachmentsReq = useRequest(
+    (signal) =>
+      serverTask ? fetchJobAttachments(serverTask.task.id, signal) : Promise.resolve([]),
+    { enabled: !USE_MOCK && serverTask !== null, key: serverTask?.task.id ?? "" },
+  );
+  useEffect(() => {
+    const list = restoredAttachmentsReq.data;
+    const jobId = serverTask?.task.id;
+    if (!list || !jobId || task.id !== jobId) return;
+    const signatures = list.map((item) => `${item.file_id}:${item.file_name ?? ""}`);
+    if (
+      task.attachments.length === signatures.length &&
+      task.attachments.every((item, i) => `${item.fileId}:${item.name}` === signatures[i])
+    ) {
+      return;
+    }
+    setTask((prev) =>
+      prev.id === jobId
+        ? {
+            ...prev,
+            attachments: list.map((item) => ({
+              name: item.file_name ?? item.file_id,
+              mime: item.mime_type ?? undefined,
+              fileId: item.file_id,
+            })),
+          }
+        : prev,
+    );
+  }, [restoredAttachmentsReq.data, serverTask, task.id, task.attachments]);
+
+  /** 历史任务详情里的附件名：按选中任务回查，失败时退回文件编号 */
+  const historyAttachJobId = selectedHistory
+    ? selectedHistory.id.split(":")[0]
+    : null;
+  const historyAttachReq = useRequest(
+    (signal) => fetchJobAttachments(historyAttachJobId as string, signal),
+    { enabled: !USE_MOCK && historyAttachJobId !== null, key: historyAttachJobId ?? "" },
+  );
 
   const visibleTabs = TABS.filter((item) => (item.key === "new" ? canOperate : true));
 
@@ -2015,13 +2680,51 @@ export default function TaskInfoPage({
     return () => window.clearInterval(timer);
   }, []);
 
-  /** 每 5 秒落一次盘，刷新后按 savedAt 补回流逝的运行时长 */
+  /** 停在复核页时每 15 秒刷新一次，新上报事件与最新复核结论自动对齐 */
   useEffect(() => {
+    if (USE_MOCK || tab !== "review") return;
+    const timer = window.setInterval(() => {
+      eventsReq.reload();
+      historyReq.reload();
+      commandsReq.reload();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [tab, eventsReq.reload, historyReq.reload, commandsReq.reload]);
+
+  /** 当前任务页每 10 秒对齐一次：离线宽限结束会话不会推送 WS，只能轮询发现 */
+  useEffect(() => {
+    if (USE_MOCK || tab !== "current") return;
+    const timer = window.setInterval(() => {
+      historyReq.reload();
+      commandsReq.reload();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [tab, historyReq.reload, commandsReq.reload]);
+
+  /** 指令终态推送到达后立即刷新任务与会话，不等下一次轮询 */
+  const commandResultKey = useMemo(
+    () =>
+      Object.entries(commandFeed.results)
+        .map(([id, event]) => `${id}:${event.result.state}`)
+        .sort()
+        .join(","),
+    [commandFeed.results],
+  );
+  useEffect(() => {
+    if (USE_MOCK || commandResultKey.length === 0) return;
+    historyReq.reload();
+  }, [commandResultKey, historyReq.reload]);
+
+  /** 演示模式每 5 秒落一次盘，刷新后按 savedAt 补回流逝的运行时长 */
+  useEffect(() => {
+    if (!USE_MOCK) return;
     if (elapsed % 5 !== 0) return;
+    if (!restoredRef.current) return;
     const payload: StoredTaskState = {
       v: TASK_STATE_VERSION,
       task,
       names: deviceTaskNames,
+      commands,
       joinedAt,
       offlineAt,
       elapsed,
@@ -2033,7 +2736,7 @@ export default function TaskInfoPage({
     } catch {
       /* 隐私模式下写入失败时仅保留内存状态 */
     }
-  }, [task, deviceTaskNames, joinedAt, offlineAt, elapsed, dispatchAt]);
+  }, [task, deviceTaskNames, commands, joinedAt, offlineAt, elapsed, dispatchAt]);
 
   /** 设备取消配对后任务同步摘掉该设备；一台不剩就是没有运行任务 */
   useEffect(() => {
@@ -2048,6 +2751,11 @@ export default function TaskInfoPage({
         dispatchIds: kept.length > 0 ? kept : ids,
       };
     });
+    setCommands((prev) => {
+      const entries = Object.entries(prev).filter(([id]) => pairedIds.has(id));
+      if (entries.length === Object.keys(prev).length) return prev;
+      return Object.fromEntries(entries);
+    });
   }, [pairedIds]);
 
   useEffect(() => {
@@ -2056,8 +2764,13 @@ export default function TaskInfoPage({
       const next = { ...prev };
       task.deviceIds.forEach((id) => {
         const device = devices.find((d) => d.id === id);
-        if (device && !device.online && next[id] === undefined) {
+        if (!device) return;
+        if (!device.online && next[id] === undefined) {
           next[id] = elapsed;
+          changed = true;
+        } else if (device.online && next[id] !== undefined) {
+          // 设备恢复心跳后继续计时
+          delete next[id];
           changed = true;
         }
       });
@@ -2106,8 +2819,16 @@ export default function TaskInfoPage({
       const end = offlineAt[id] ?? elapsed;
       recorded[id] = Math.max(0, end - (joinedAt[id] ?? 0));
     });
-    return buildSessions(task.deviceIds, deviceTaskNames, recorded, task.operator);
-  }, [task.deviceIds, deviceTaskNames, task.operator, joinedAt, offlineAt, elapsed]);
+    const onlineById = Object.fromEntries(devices.map((d) => [d.id, d.online]));
+    return buildSessions(
+      task.deviceIds,
+      deviceTaskNames,
+      recorded,
+      task.operator,
+      !USE_MOCK,
+      onlineById,
+    );
+  }, [task.deviceIds, deviceTaskNames, task.operator, joinedAt, offlineAt, elapsed, devices]);
 
   const firstDevice = (task.dispatchIds ?? task.deviceIds)[0];
   const dispatchedCount = (task.dispatchIds ?? task.deviceIds).length;
@@ -2188,14 +2909,42 @@ export default function TaskInfoPage({
     );
   }, [history, filterSite, filterBatch, filterDevice, filterQuery]);
 
-  const updateEvent = (id: string, patch: Partial<ReviewEvent>) =>
-    setEvents((prev) => prev.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  const siteOptions = useMemo(
+    () => [...new Set([...SITES, ...history.map((h) => h.site).filter(Boolean)])],
+    [history],
+  );
+
+  const updateEvent = (id: string, patch: Partial<ReviewEvent>) => {
+    if (USE_MOCK) {
+      setMockEvents((prev) => prev.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+      return;
+    }
+    setEventOverrides((prev) => {
+      const base = prev[id] ?? realEvents.find((event) => event.id === id);
+      if (!base) return prev;
+      return { ...prev, [id]: { ...base, ...patch } };
+    });
+  };
 
   const reviewGroup = reviewTaskName
     ? eventGroups.find((group) => group.taskName === reviewTaskName) ?? null
     : null;
   const reviewEvent = reviewGroup?.events.find((e) => e.id === reviewEventId) ?? null;
-  const reviewProfile = reviewEvent ? scoreFor(reviewEvent.device) : null;
+  /** 演示分数只服务演示模式；真实模式取该事件所属会话的服务端评分 */
+  const reviewSession =
+    !USE_MOCK && reviewEvent?.sessionId
+      ? (historyReq.data?.sessions.find((item) => item.session_id === reviewEvent.sessionId) ??
+        null)
+      : null;
+  const reviewProfile =
+    USE_MOCK && reviewEvent ? scoreFor(reviewEvent.device) : null;
+  const reviewScore = USE_MOCK ? reviewProfile?.score ?? null : reviewSession?.score.value ?? null;
+  const reviewCoverage =
+    USE_MOCK
+      ? reviewProfile?.coverage ?? null
+      : reviewSession === null
+        ? null
+        : Math.round(reviewSession.score.coverage * 100);
 
   const selectReviewEvent = (event: ReviewEvent) => {
     setReviewEventId(event.id);
@@ -2212,17 +2961,44 @@ export default function TaskInfoPage({
   const toggleTask = (taskName: string) =>
     setExpandedTasks((prev) => ({ ...prev, [taskName]: !prev[taskName] }));
 
-  const saveReview = () => {
-    if (!reviewEvent || draftConclusion === null) return;
-    updateEvent(reviewEvent.id, {
-      status: statusOf(draftConclusion),
-      reviewer: task.operator,
-      note: draftNote,
-    });
-    notify("复核已保存", "success");
+  const saveReview = async () => {
+    if (!reviewEvent || draftConclusion === null || savingReview) return;
+    if (USE_MOCK) {
+      updateEvent(reviewEvent.id, {
+        status: statusOf(draftConclusion),
+        reviewer: task.operator,
+        note: draftNote,
+      });
+      notify("复核已保存", "success");
+      return;
+    }
+
+    setSavingReview(true);
+    try {
+      const updated = await reviewEventOnServer(reviewEvent.id, {
+        conclusion: serverConclusionOf(draftConclusion),
+        remark: draftNote.trim().length > 0 ? draftNote.trim() : null,
+      });
+      const mapped = reviewEventFrom(
+        updated,
+        new Map((historyReq.data?.sessions ?? []).map((item) => [item.session_id, item])),
+        new Map((historyReq.data?.jobs ?? []).map((item) => [item.job_id, item])),
+      );
+      setEventOverrides((prev) => ({ ...prev, [mapped.id]: mapped }));
+      eventsReq.reload();
+      notify("复核已保存", "success");
+    } catch (error) {
+      notify(`复核保存失败：${errorText(error)}`, "error");
+    } finally {
+      setSavingReview(false);
+    }
   };
 
-  const handleCreate = (input: NewTaskInput) => {
+  const applyDispatch = (
+    input: NewTaskInput,
+    jobId?: string,
+    serverAttachments?: Attachment[],
+  ) => {
     const at = new Date();
     const names: Record<string, string> = {};
     input.deviceIds.forEach((id) => {
@@ -2246,7 +3022,7 @@ export default function TaskInfoPage({
       return next;
     });
     setOfflineAt((prev) => {
-      const next = { ...prev };
+      const next: Record<string, number> = { ...prev };
       input.deviceIds.forEach((id) => {
         delete next[id];
       });
@@ -2255,9 +3031,10 @@ export default function TaskInfoPage({
     setDispatchAt(elapsed);
     setSelectedDevice(null);
     setSelectedHistory(null);
+    if (jobId) dispatchGuardRef.current = { jobId, at: at.getTime() };
     setTask((prev) => ({
       ...prev,
-      id: dispatchedTaskId(prev.id, at),
+      id: jobId ?? dispatchedTaskId(prev.id, at),
       site: input.site,
       hall: input.hall,
       scene: input.scene,
@@ -2269,7 +3046,7 @@ export default function TaskInfoPage({
       dispatchIds: input.deviceIds,
       startAt: clock(at),
       note: input.note,
-      attachments: input.attachments,
+      attachments: serverAttachments ?? input.attachments,
     }));
     notify(
       continued.length > 0
@@ -2278,6 +3055,155 @@ export default function TaskInfoPage({
       "success",
     );
     setTab("current");
+  };
+
+  const handleCreate = (input: NewTaskInput) => {
+    if (USE_MOCK) {
+      applyDispatch(input);
+      return;
+    }
+    void dispatchToServer(input);
+  };
+
+  const dispatchToServer = async (input: NewTaskInput) => {
+    if (submitting) return;
+    const picked = input.deviceIds.flatMap((id) => {
+      const summary = summaries.get(id);
+      return summary ? [summary] : [];
+    });
+    const noVersion = picked.filter((item) => item.status === null);
+    if (picked.length !== input.deviceIds.length || noVersion.length > 0) {
+      notify("勾选设备尚未上报状态，暂时无法下发", "error");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const ownerId = loadSession()?.user.user_id;
+      const files = input.attachments.flatMap((item) =>
+        item.file ? [{ item, file: item.file }] : [],
+      );
+      const uploaded: Attachment[] = [];
+      for (let index = 0; index < files.length; index += 1) {
+        if (!ownerId) {
+          notify("登录信息缺失，无法上传附件，请重新登录", "error");
+          return;
+        }
+        const { item, file } = files[index];
+        setUploadHint(`上传附件 ${index + 1}/${files.length} · 0%`);
+        const done = await uploadFile(
+          file,
+          { owner_id: ownerId, kind: "job_meta" },
+          (sent, total) => {
+            const percent = total === 0 ? 100 : Math.round((sent / total) * 100);
+            setUploadHint(`上传附件 ${index + 1}/${files.length} · ${percent}%`);
+          },
+        );
+        uploaded.push({ name: item.name, mime: item.mime, url: item.url, fileId: done.file_id });
+      }
+
+      const job = await createJob({
+        farm_id: input.site,
+        house_id: input.hall,
+        scenario: input.scene === "蛋鸡" ? "layer" : "broiler",
+        batch_id: input.batch,
+        owner_name: input.leader,
+        location: {
+          farm_id: input.site,
+          farm_name: input.site,
+          house_id: input.hall,
+          house_name: input.hall,
+          geo: parseGeoInput(input.location, input.locationAccuracy ?? null),
+        },
+        attachment_ids: uploaded.flatMap((item) => (item.fileId ? [item.fileId] : [])),
+        status: "dispatched",
+        remark: input.note.length > 0 ? input.note : null,
+      });
+      const results = await Promise.allSettled(
+        picked.map((item) =>
+          dispatchStartJob(
+            item.device_id,
+            item.status?.state_version ?? 0,
+            item.status?.task_state_version ?? 0,
+            job.job_id,
+          ),
+        ),
+      );
+      const failed = results.filter((result) => result.status === "rejected");
+      const accepted: Record<string, string> = {};
+      results.forEach((result, i) => {
+        if (result.status === "fulfilled") {
+          accepted[picked[i].device_id] = result.value.command_id;
+        }
+      });
+      applyDispatch(input, job.job_id, uploaded);
+      setCommands((prev) => ({ ...prev, ...accepted }));
+      historyReq.reload();
+      eventsReq.reload();
+      commandsReq.reload();
+      if (failed.length > 0) {
+        notify(
+          `任务 ${job.job_id} 已创建，${failed.length}/${picked.length} 台设备指令下发失败`,
+          "error",
+        );
+      } else {
+        notify(`已下发任务 ${job.job_id}：${input.deviceIds.join("、")}`, "success");
+      }
+    } catch (error) {
+      notify(`下发失败：${errorText(error)}`, "error");
+    } finally {
+      setSubmitting(false);
+      setUploadHint(null);
+    }
+  };
+
+  const endCurrentTask = async () => {
+    if (ending) return;
+    if (USE_MOCK) {
+      setTask(createInitialTask(new Date()));
+      setDeviceTaskNames({});
+      setCommands({});
+      setJoinedAt({});
+      setOfflineAt({});
+      setDispatchAt(0);
+      setElapsed(0);
+      setSelectedDevice(null);
+      setEndConfirmOpen(false);
+      notify("已结束任务", "success");
+      return;
+    }
+
+    /** 每台设备按自己正在执行的任务下发；承接运行的设备属于更早的任务 */
+    const targets = task.deviceIds.flatMap((id) => {
+      const jobId = serverTask?.jobIds[id];
+      return jobId
+        ? [{ id, jobId, stateVersion: summaries.get(id)?.status?.state_version ?? 0 }]
+        : [];
+    });
+    if (targets.length === 0) {
+      notify("未取到设备所属任务，暂时无法结束，请刷新后重试", "error");
+      return;
+    }
+
+    setEnding(true);
+    try {
+      const results = await Promise.allSettled(
+        targets.map((item) => dispatchEndJob(item.id, item.stateVersion, item.jobId)),
+      );
+      const failed =
+        results.filter((result) => result.status === "rejected").length +
+        (task.deviceIds.length - targets.length);
+      historyReq.reload();
+      commandsReq.reload();
+      setEndConfirmOpen(false);
+      if (failed > 0) {
+        notify(`结束指令已下发，${failed}/${task.deviceIds.length} 台设备未成功`, "error");
+      } else {
+        notify(`已下发结束指令：${targets.map((item) => item.id).join("、")}`, "success");
+      }
+    } finally {
+      setEnding(false);
+    }
   };
 
   return (
@@ -2308,11 +3234,11 @@ export default function TaskInfoPage({
             <>
               <SectionHead>
                 <SectionTitle>当前任务</SectionTitle>
-                <SectionHint>当前没有已接入的运行设备</SectionHint>
+                <SectionHint>尚未下发任务</SectionHint>
               </SectionHead>
               <Card>
                 <EmptyNote>
-                  暂无运行设备 · 请先在「设备配对」接入设备，再到「新建任务」下发
+                  暂无运行任务 · 请到「新建任务」下发；设备状态见「设备信息」
                 </EmptyNote>
               </Card>
             </>
@@ -2338,10 +3264,22 @@ export default function TaskInfoPage({
                       </TaskNameRow>
                       <TaskId>{task.id}</TaskId>
                     </div>
-                    <TimerBlock>
-                      <span>运行时长</span>
-                      <b>{formatDuration(Math.max(0, elapsed - dispatchAt))}</b>
-                    </TimerBlock>
+                    <TimerRow>
+                      <TimerBlock>
+                        <span>运行时长</span>
+                        <b>{formatDuration(Math.max(0, elapsed - dispatchAt))}</b>
+                      </TimerBlock>
+                      {canOperate && (
+                        <SmallBtn
+                          type="button"
+                          $danger
+                          disabled={ending}
+                          onClick={() => setEndConfirmOpen(true)}
+                        >
+                          结束任务
+                        </SmallBtn>
+                      )}
+                    </TimerRow>
                   </TaskTop>
                   <MetaGrid>
                     <Meta><span>场区</span><b>{task.site}</b></Meta>
@@ -2360,6 +3298,26 @@ export default function TaskInfoPage({
                     </Meta>
                     <Meta><span>开始时间</span><b>今天 {task.startAt}</b></Meta>
                   </MetaGrid>
+                  {trackedCommands.length > 0 && (
+                    <CommandRow>
+                      <CommandRowLabel>下发回执</CommandRowLabel>
+                      <CommandChips>
+                        {trackedCommands.map((item) => {
+                          const result = commandFeed.results[item.command_id]?.result;
+                          const state = result?.state ?? "accepted";
+                          return (
+                            <Tag
+                              key={item.command_id}
+                              $tone={COMMAND_STATE_TONE[state]}
+                              title={result?.message ?? "等待设备回执"}
+                            >
+                              {item.device_id} · {COMMAND_STATE_LABEL[state]}
+                            </Tag>
+                          );
+                        })}
+                      </CommandChips>
+                    </CommandRow>
+                  )}
                   {(task.note || task.attachments.length > 0) && (
                     <NoteLine>
                       {task.note && <span>备注：{task.note}</span>}
@@ -2400,6 +3358,8 @@ export default function TaskInfoPage({
                 </CardBody>
               </Card>
 
+              {USE_MOCK ? (
+                <>
               <TwoCol>
                 <Card>
                   <CardHead>
@@ -2557,6 +3517,14 @@ export default function TaskInfoPage({
                   </StageChart>
                 </CardBody>
               </Card>
+                </>
+              ) : (
+                <Card>
+                  <CardBody>
+                    <EmptyNote>暂无评分结果 · 待会话评估数据接入后展示</EmptyNote>
+                  </CardBody>
+                </Card>
+              )}
             </>
           )}
 
@@ -2571,6 +3539,8 @@ export default function TaskInfoPage({
                 devices={devices}
                 runningIds={task.deviceIds}
                 onCreate={handleCreate}
+                submitting={submitting}
+                uploadHint={uploadHint}
               />
             </>
           )}
@@ -2668,14 +3638,20 @@ export default function TaskInfoPage({
                               <b>
                                 {reviewEvent.action} · 置信度 {reviewEvent.conf.toFixed(2)}
                               </b>
-                              <ReviewSub>模型 hand-pose-2d · 规则 {reviewEvent.rule}</ReviewSub>
-                              <ReviewSub
-                                style={{
-                                  color: reviewEvent.ai === "违规" ? HUD.orange : HUD.ok,
-                                }}
-                              >
-                                AI 判定{reviewEvent.ai} · {reviewEvent.aiReason}
-                              </ReviewSub>
+                              <ReviewSub>规则 {reviewEvent.rule}</ReviewSub>
+                              {reviewEvent.ai ? (
+                                <ReviewSub
+                                  style={{
+                                    color: reviewEvent.ai === "违规" ? HUD.orange : HUD.ok,
+                                  }}
+                                >
+                                  AI 判定{reviewEvent.ai} · {reviewEvent.aiReason}
+                                </ReviewSub>
+                              ) : (
+                                <ReviewSub>
+                                  可评估性 {reviewEvent.evaluability ?? reviewEvent.evaluable}
+                                </ReviewSub>
+                              )}
                             </ReviewValue>
                           </ReviewRow>
                           <ReviewRow>
@@ -2734,10 +3710,10 @@ export default function TaskInfoPage({
                           <SmallBtn
                             type="button"
                             $primary
-                            disabled={!canOperate || draftConclusion === null}
+                            disabled={!canOperate || draftConclusion === null || savingReview}
                             onClick={saveReview}
                           >
-                            保存复核
+                            {savingReview ? "保存中…" : "保存复核"}
                           </SmallBtn>
                           <SaveHint>
                             {canOperate
@@ -2756,11 +3732,11 @@ export default function TaskInfoPage({
                           <MetaGrid>
                             <Meta>
                               <span>暂评</span>
-                              <b>{reviewProfile ? reviewProfile.score : "--"}</b>
+                              <b>{reviewScore ?? "--"}</b>
                             </Meta>
                             <Meta>
                               <span>覆盖率</span>
-                              <b>{reviewProfile ? `${reviewProfile.coverage}%` : "--"}</b>
+                              <b>{reviewCoverage === null ? "--" : `${reviewCoverage}%`}</b>
                             </Meta>
                             <Meta>
                               <span>可评估事件</span>
@@ -2785,12 +3761,24 @@ export default function TaskInfoPage({
               <SectionHead>
                 <SectionTitle>事件复核</SectionTitle>
                 <SectionHint>
-                  待复核 {pendingCount} · 已复核 {reviewedCount} · 按任务名称拆分，覆盖当前与历史任务
+                  {USE_MOCK
+                    ? `待复核 ${pendingCount} · 已复核 ${reviewedCount} · 按任务名称拆分，覆盖当前与历史任务`
+                    : eventsReq.error
+                      ? "事件列表加载失败，稍后自动重试"
+                      : `已上报 ${events.length} · 待复核 ${pendingCount} · 已复核 ${reviewedCount} · 每 15 秒自动刷新`}
                 </SectionHint>
               </SectionHead>
               {eventGroups.length === 0 ? (
                 <Card>
-                  <EmptyNote>暂无复核事件</EmptyNote>
+                  <EmptyNote>
+                    {USE_MOCK
+                      ? "暂无复核事件"
+                      : eventsReq.loading
+                        ? "正在加载事件…"
+                        : eventsReq.error
+                          ? "事件列表加载失败，请稍后刷新"
+                          : "暂无已上报事件"}
+                  </EmptyNote>
                 </Card>
               ) : (
                 eventGroups.map((group) => {
@@ -2911,7 +3899,12 @@ export default function TaskInfoPage({
                   </MetaGrid>
                   <NoteLine>
                     <span>
-                      附件：{selectedHistory.attachments.length ? selectedHistory.attachments.join("、") : "无"}
+                      附件：
+                      {(USE_MOCK
+                        ? selectedHistory.attachments
+                        : (historyAttachReq.data?.map((item) => item.file_name ?? item.file_id) ??
+                          selectedHistory.attachments)
+                      ).join("、") || "无"}
                     </span>
                   </NoteLine>
                 </CardBody>
@@ -2957,7 +3950,7 @@ export default function TaskInfoPage({
                       onChange={(e) => setFilterSite(e.target.value)}
                     >
                       <option value="全部场区">全部场区</option>
-                      {SITES.map((s) => (
+                      {siteOptions.map((s) => (
                         <option key={s} value={s}>{s}</option>
                       ))}
                     </FilterSelect>
@@ -2972,6 +3965,12 @@ export default function TaskInfoPage({
                       ))}
                     </FilterSelect>
                   </FilterBar>
+                  <AsyncState
+                    loading={!USE_MOCK && historyReq.loading}
+                    error={USE_MOCK ? null : historyReq.error}
+                    onRetry={USE_MOCK ? undefined : () => historyReq.reload()}
+                    loadingText="正在读取任务列表"
+                  >
                   <TableWrap>
                     <Table>
                       <thead>
@@ -3017,12 +4016,37 @@ export default function TaskInfoPage({
                       </tbody>
                     </Table>
                   </TableWrap>
+                  </AsyncState>
                 </CardBody>
               </Card>
             </>
           )}
         </ContentInner>
       </Content>
+
+      {endConfirmOpen && (
+        <Overlay onClick={() => !ending && setEndConfirmOpen(false)} role="presentation">
+          <Dialog
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="确认结束任务"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <DialogTitle>结束任务</DialogTitle>
+            <DialogText>
+              将向 <b>{task.deviceIds.join("、")}</b> 下发结束指令，设备停止录制后任务进入历史任务。
+            </DialogText>
+            <DialogActions>
+              <SmallBtn type="button" disabled={ending} onClick={() => setEndConfirmOpen(false)}>
+                取消
+              </SmallBtn>
+              <SmallBtn type="button" $danger disabled={ending} onClick={() => void endCurrentTask()}>
+                {ending ? "正在结束…" : "确认结束"}
+              </SmallBtn>
+            </DialogActions>
+          </Dialog>
+        </Overlay>
+      )}
 
       <AttachmentDialog attachment={preview} onClose={() => setPreview(null)} />
     </Page>

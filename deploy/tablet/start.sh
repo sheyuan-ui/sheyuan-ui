@@ -61,6 +61,13 @@ echo "── 启动 MediaMTX (RTSP :8554 / HLS :8888) ──"
 echo "── 启动 go2rtc (API :1984 / RTSP :8555) ──"
 ( cd "$ROOT/go2rtc" && setsid -f ./go2rtc -config go2rtc.yaml > "$LOG/go2rtc.log" 2>&1 < /dev/null )
 
+echo "── 数据库迁移（先备份）──"
+if [ -f "$ROOT/data/helmet-hub.db" ]; then
+  cp -f "$ROOT/data/helmet-hub.db" "$ROOT/data/helmet-hub.db.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null
+fi
+( . "$ROOT/bin/env.sh"; cd "$ROOT/server" && node src/cli/migrate.ts ) >> "$LOG/migrate.log" 2>&1 \
+  && echo "   迁移完成" || echo "   ❌ 迁移失败，见 logs/migrate.log"
+
 echo "── 启动管理服务 (:$API_PORT) ──"
 ( . "$ROOT/bin/env.sh"; cd "$ROOT/server" && setsid -f node src/cli/serve.ts > "$LOG/server.log" 2>&1 < /dev/null )
 

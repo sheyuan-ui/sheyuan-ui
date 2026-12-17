@@ -8,7 +8,9 @@ interface CommandRow {
   command_id: string;
   device_id: string;
   session_id: string | null;
+  job_id: string | null;
   expected_state_version: number;
+  expected_task_state_version: number | null;
   action: CommandAction;
   issued_at: string;
   expires_at: string;
@@ -23,7 +25,9 @@ function toCommand(row: CommandRow): Command {
     command_id: row.command_id,
     device_id: row.device_id,
     session_id: row.session_id,
+    job_id: row.job_id,
     expected_state_version: row.expected_state_version,
+    expected_task_state_version: row.expected_task_state_version,
     action: row.action,
     issued_at: row.issued_at,
     expires_at: row.expires_at,
@@ -36,6 +40,17 @@ function toCommand(row: CommandRow): Command {
   };
 }
 
+export interface CommandFilter {
+  device_id?: string;
+  job_id?: string;
+  limit?: number;
+}
+
+export interface CommandCreateMeta {
+  /** 下发人（人账号 user_id）；设备侧或共享令牌发起时为 null */
+  issued_by?: string | null;
+}
+
 export class CommandRepository {
   readonly db: Db;
 
@@ -43,7 +58,7 @@ export class CommandRepository {
     this.db = db;
   }
 
-  create(command: Command): Command {
+  create(command: Command, meta: CommandCreateMeta = {}): Command {
     if (toIso(command.expires_at) < toIso(command.issued_at)) {
       throw new ValidationError("expires_at 不能早于 issued_at");
     }
@@ -51,16 +66,20 @@ export class CommandRepository {
       this.db
         .prepare(
           `INSERT INTO command (
-             command_id, device_id, session_id, expected_state_version, action,
+             command_id, device_id, session_id, job_id, expected_state_version,
+             expected_task_state_version, action,
              issued_at, expires_at,
-             result_state, result_code, result_message, finished_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             result_state, result_code, result_message, finished_at,
+             issued_by, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           command.command_id,
           command.device_id,
           command.session_id,
+          command.job_id,
           command.expected_state_version,
+          command.expected_task_state_version,
           command.action,
           toIso(command.issued_at),
           toIso(command.expires_at),
@@ -68,6 +87,7 @@ export class CommandRepository {
           command.result.code,
           command.result.message,
           command.result.finished_at === null ? null : toIso(command.result.finished_at),
+          meta.issued_by ?? null,
           nowIso(),
         );
     } catch (error) {
@@ -90,6 +110,7 @@ export class CommandRepository {
   /**
    * 回报执行结果。已进入终态（completed/rejected/timeout/failed）的指令不再改写，
    * 重复回执按幂等处理直接返回当前值。
+   * UPDATE 带 result_state = 'accepted' 条件，避免与超时 sweeper 并发时覆盖终态。
    */
   setResult(commandId: string, result: CommandResult): Command {
     const current = this.get(commandId);
@@ -99,7 +120,7 @@ export class CommandRepository {
     this.db
       .prepare(
         `UPDATE command SET result_state = ?, result_code = ?, result_message = ?, finished_at = ?
-         WHERE command_id = ?`,
+         WHERE command_id = ? AND result_state = 'accepted'`,
       )
       .run(
         result.state,
@@ -114,17 +135,47 @@ export class CommandRepository {
     return updated;
   }
 
+  /** 超过 expires_at 仍为 accepted 的指令改判 timeout；返回改判后的指令，供推送使用。 */
+  expireOverdueCommands(at: string = nowIso()): Command[] {
+    const now = toIso(at);
+    const rows = this.db
+      .prepare("SELECT * FROM command WHERE result_state = 'accepted' AND expires_at < ?")
+      .all(now) as unknown as CommandRow[];
+    if (rows.length === 0) return [];
+
+    this.db
+      .prepare(
+        `UPDATE command SET result_state = 'timeout', finished_at = ?
+         WHERE result_state = 'accepted' AND expires_at < ?`,
+      )
+      .run(now, now);
+
+    return rows.map((row) =>
+      toCommand({
+        ...row,
+        result_state: "timeout",
+        result_code: null,
+        result_message: null,
+        finished_at: now,
+      }),
+    );
+  }
+
   /** 超过 expires_at 仍为 accepted 的指令改判 timeout；返回处理条数。 */
   expireOverdue(at: string = nowIso()): number {
-    const now = toIso(at);
-    return Number(
-      this.db
-        .prepare(
-          `UPDATE command SET result_state = 'timeout', finished_at = ?
-           WHERE result_state = 'accepted' AND expires_at < ?`,
-        )
-        .run(now, now).changes,
-    );
+    return this.expireOverdueCommands(at).length;
+  }
+
+  /** 设备待领指令：仍为 accepted 且未过期，按签发顺序返回 */
+  listPending(deviceId: string, at: string = nowIso(), limit = 20): Command[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM command
+         WHERE device_id = ? AND result_state = 'accepted' AND expires_at > ?
+         ORDER BY issued_at, command_id LIMIT ?`,
+      )
+      .all(deviceId, toIso(at), limit) as unknown as CommandRow[];
+    return rows.map(toCommand);
   }
 
   listByDevice(deviceId: string, limit = 50): Command[] {
@@ -142,6 +193,31 @@ export class CommandRepository {
         "SELECT * FROM command WHERE session_id = ? ORDER BY issued_at, command_id",
       )
       .all(sessionId) as unknown as CommandRow[];
+    return rows.map(toCommand);
+  }
+
+  /** 刷新恢复用：按设备/任务倒序取最近指令，不要求至少一个过滤条件。 */
+  list(filter: CommandFilter = {}): Command[] {
+    const limit = filter.limit ?? 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new ValidationError("limit 必须在 1–200 之间");
+    }
+    const where: string[] = [];
+    const params: string[] = [];
+    if (filter.device_id !== undefined) {
+      where.push("device_id = ?");
+      params.push(filter.device_id);
+    }
+    if (filter.job_id !== undefined) {
+      where.push("job_id = ?");
+      params.push(filter.job_id);
+    }
+    const whereSql = where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM command${whereSql} ORDER BY issued_at DESC, command_id DESC LIMIT ?`,
+      )
+      .all(...params, limit) as unknown as CommandRow[];
     return rows.map(toCommand);
   }
 }

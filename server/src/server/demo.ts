@@ -33,7 +33,9 @@ export const DEMO_HTML = `<!doctype html>
 </style>
 </head>
 <body>
-<header>helmet-hub 验证台 · 亲眼看到接口层的变化</header>
+<header>helmet-hub 验证台 · 亲眼看到接口层的变化
+  <a href="/device" style="float:right;color:#9fc4ff;font-size:13px">手机设备模拟器 →</a>
+</header>
 <main>
   <section id="authbar">
     <h2>登录</h2>
@@ -60,6 +62,15 @@ export const DEMO_HTML = `<!doctype html>
   <section>
     <h2>会话</h2>
     <table id="sessions"></table>
+    <p><button id="refresh">刷新设备、任务与会话</button></p>
+  </section>
+  <section>
+    <h2>算法帧实时转发观察（无视频）</h2>
+    <p><input id="frame-device" value="phone-test-01" placeholder="手机模拟的设备 ID">
+      <button id="observe-frames">订阅此设备</button>
+      <span class="muted" id="frame-state">请先登录再订阅；断线后重新点击订阅</span></p>
+    <p class="muted">显示服务端实时转发的模拟 JSON，不存历史、不表示已接通 HLS 或检测框叠加。</p>
+    <pre id="frame-data" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto"></pre>
   </section>
   <section>
     <h2>事件与人工复核（只改 review，AI 判定不变）</h2>
@@ -84,6 +95,30 @@ var CHUNK = 8;
 var state = { version: 0, device: null, session: null, upload: null };
 var socket = null;
 var authToken = sessionStorage.getItem('helmet.demo.token');
+var frameSocket = null;
+var frameCount = 0;
+
+document.getElementById('refresh').onclick = function () { load().catch(function (e) { log('刷新失败'); }); };
+document.getElementById('observe-frames').onclick = function () {
+  if (!authToken) { setAuth('请先登录'); return; }
+  if (frameSocket) frameSocket.close();
+  frameCount = 0;
+  var id = document.getElementById('frame-device').value.trim();
+  var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?topics=device.status');
+  frameSocket = ws;
+  ws.onopen = function () { ws.send(JSON.stringify({ type: 'subscribe_frames', device_id: id, token: authToken })); };
+  ws.onmessage = function (event) {
+    if (frameSocket !== ws) return;
+    var message = JSON.parse(event.data);
+    if (message.type === 'subscribed_frames') document.getElementById('frame-state').textContent = '已订阅 ' + message.device_id;
+    if (message.type === 'error') document.getElementById('frame-state').textContent = message.message;
+    if (message.topic !== 'algorithm.frame') return;
+    frameCount += 1;
+    document.getElementById('frame-state').textContent = '实时收到 ' + frameCount + ' 帧';
+    document.getElementById('frame-data').textContent = JSON.stringify(message, null, 2);
+  };
+  ws.onclose = function () { if (frameSocket === ws) document.getElementById('frame-state').textContent = '已断开，重新点击订阅'; };
+};
 
 function authHeaders() {
   return authToken ? { authorization: 'Bearer ' + authToken } : {};

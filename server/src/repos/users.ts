@@ -104,4 +104,17 @@ export class UserRepository {
       .prepare("UPDATE app_user SET password_hash = ?, updated_at = ? WHERE user_id = ?")
       .run(passwordHash, at, userId);
   }
+
+  /** 删除账号；auth_refresh_token 由外键级联清理，历史审计保留 actor_id 快照 */
+  delete(userId: string): boolean {
+    const result = this.db.prepare("DELETE FROM app_user WHERE user_id = ?").run(userId);
+    return Number(result.changes) > 0;
+  }
+
+  countActiveAdmins(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS total FROM app_user WHERE role = 'admin' AND status = 'active'")
+      .get() as unknown as { total: number };
+    return Number(row.total);
+  }
 }

@@ -13,6 +13,9 @@
 # 部署脚本必须在 Linux/Termux 上以 LF 换行执行
 *.sh    text eol=lf
 
+# SQL 迁移按文件内容算校验和，换行变化会导致迁移校验失败
+*.sql   text eol=lf
+
 *.png   binary
 *.jpg   binary
 *.jpeg  binary

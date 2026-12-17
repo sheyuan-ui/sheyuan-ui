@@ -98,15 +98,23 @@ export function registerJobRoutes(router: Router): void {
     return { status: 200, data: job };
   });
 
+  router.add("GET", API.jobAttachments(":id"), (ctx) => {
+    const jobId = ctx.params.id as string;
+    if (!ctx.repos.jobs.get(jobId)) throw new HttpError("NOT_FOUND", `任务不存在：${jobId}`);
+    return { status: 200, data: ctx.repos.uploads.listForJob(jobId) };
+  });
+
   router.add("POST", API.jobAttachments(":id"), async (ctx) => {
     const body = await readJsonBody(ctx.req);
     return withIdempotency(ctx, "jobs.attachment", requestFingerprint(body.raw), () => {
       const input = asObject(body.value);
       const fileId = str(input, "file_id");
-      return {
-        status: 200,
-        data: ctx.repos.jobs.addAttachment(ctx.params.id as string, fileId),
-      };
+      if (!ctx.repos.uploads.get(fileId)) {
+        throw new HttpError("NOT_FOUND", `上传文件不存在：${fileId}`);
+      }
+      const job = ctx.repos.jobs.addAttachment(ctx.params.id as string, fileId);
+      ctx.repos.uploads.linkToJob(fileId, job.job_id);
+      return { status: 200, data: job };
     });
   });
 }

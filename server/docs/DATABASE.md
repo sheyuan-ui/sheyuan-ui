@@ -61,11 +61,33 @@ erDiagram
 | `wifi.connected/ssid/rssi_dbm` | `wifi_connected` / `wifi_ssid` / `wifi_rssi_dbm` |
 | `hub_reachable`、`cloud_reachable` | 0/1 |
 | `task_state` | 六值枚举 |
+| `faults` | JSON 字符串数组（`TEXT`，可空）；`NULL` = 未上报/未知，`'[]'` = 明确无故障；未知码原样保留 |
 | `storage_free_bytes` | ≥ 0 |
+| `storage_total_bytes` | `NULL` 或 > 0；旧设备未上报为 `NULL` |
+| `board_mem_available_mb` | `NULL` 或 ≥ 0；设备侧必要信号，旧设备不传或传 `-10000` 时为 `NULL` |
+| `board_cpu_load_pct` | `NULL` 或 0–100 |
+| `board_platform` | TEXT，可空 |
+| `power_last_session_closed` | `NULL` 或 0/1 |
+| `storage_mounted`、`storage_readonly` | `NULL` 或 0/1 |
+| `lamp_send_ok`、`lamp_lit` | `NULL` 或 0/1 |
+| `lamp_last_code`、`lamp_effect`、`lamp_color` | TEXT，可空 |
+| `lamp_seq` | `NULL` 或 ≥ 0 |
+| `screen_heartbeat_ok` | `NULL` 或 0/1 |
+| `screen_last_ack_age_ms`、`screen_hb_missed` | `NULL` 或 ≥ 0 |
+| `camera_node_map`、`camera_ts_source` | TEXT，可空 |
+| `camera_opened_left`、`camera_opened_right` | `NULL` 或 0/1 |
+| `camera_frame_ts_mono_ns` | TEXT，可空；纳秒时间戳超出 JS 安全整数，按字符串原样保存 |
+| `power_normal_off`、`power_force_off` | `NULL` 或 0/1 |
+| `audio_path_ok`、`audio_last_play_ok`、`audio_hp_plugged` | `NULL` 或 0/1 |
+| `audio_last_play_code` | TEXT，可空 |
+| `network_provision_state` | TEXT，可空 |
 | `last_seen` | 设备上报时刻（UTC ISO） |
-| `state_version` | 乐观锁版本，较小值写入被丢弃 |
+| `state_version` | 全量状态版本，较小值写入被丢弃 |
+| `task_state_version` | 任务状态版本，只在 `task_state` 变化时 +1；指令下发的前置条件 |
 
 内部列 `received_at` 记录管理服务收到时刻；离线判定用 `last_seen` 与心跳阈值计算，不落库布尔值。
+
+设备侧必要信号由迁移 `0013` 加上，相机 / 电源 / 播报 / 配网第二批信号由迁移 `0014` 加上，列约束与上表一致；`-10000` 哨兵在入库前就被解析成 `NULL`，库里不会出现该值。
 
 ### 3.2 任务
 
@@ -91,7 +113,10 @@ erDiagram
 
 ### 3.5 指令
 
-`command` 展开 `result`。状态迁移只允许从 `accepted` 进入终态
+`command` 展开 `result`，`job_id` 可空（`snapshot` / `sync_time` / `reboot` 不属于任务），
+外键 `ON DELETE SET NULL`；任务名与作业日期不落库，推送指令时现拼快照。
+`expected_state_version` 仅诊断记录；版本前置条件是 `expected_task_state_version`（见 §14）。
+状态迁移只允许从 `accepted` 进入终态
 （`completed` / `rejected` / `timeout` / `failed`）；重复回执返回当前值。
 `expireOverdue()` 把已过 `expires_at` 的 `accepted` 改判 `timeout`，
 让界面能区分“超时”与“拒绝”。
@@ -131,8 +156,9 @@ erDiagram
 | 索引 | 支撑查询 |
 | --- | --- |
 | `device_status(last_seen)` | 离线扫描、总览排序 |
-| `command(device_id, issued_at)` | 单台指令历史 |
+| `command(device_id, issued_at)` | 单台指令历史、取指令 |
 | `command(result_state, expires_at)` | 超时清理 |
+| `command(job_id)` | 按任务追溯指令 |
 | `job(farm_id, house_id, created_at)` | 按场区/栋舍看任务 |
 | `session(device_id, started_at)`、`session(job_id)` | 单台会话、任务时间线 |
 | `event(session_id, device_monotonic_ms)` | 事件回看按视频时间排序 |
@@ -152,7 +178,7 @@ erDiagram
 | `jobs` | `create`、`get`、`addAttachment`、`updateStatus`、`list(filter)`、`listByDevice` |
 | `sessions` | `create`、`get`、`saveScore`、`end`、`list(filter)`、`listByJob`、`listByDevice`、`listScoreVersions` |
 | `events` | `insert`、`insertMany`、`get`、`listBySession`、`review`、`countByReview`、`listReviewHistory` |
-| `commands` | `create`、`get`、`setResult`、`expireOverdue`、`listByDevice`、`listBySession` |
+| `commands` | `create`、`get`、`setResult`、`expireOverdue`、`listPending`、`listByDevice`、`listBySession` |
 | `uploads` | `create`、`get`、`getChunkSize`、`getStoragePath`、`updateProgress`、`markUploading`、`markFailed`、`recordChunk`、`markIntegrityVerified`、`verify`、`archive`、`listByStatus`、`listByJob`、`listBySession` |
 | `idempotency` | `reserve`、`complete`、`release`、`cleanupExpired` |
 | `audit` | `append`、`list`、`listByTarget` |
@@ -234,8 +260,8 @@ erDiagram
 - **双写分工**：心跳把设备上报快照写 `device_status`（按 `state_version` 丢弃陈旧值），把「服务端最近一次收到心跳」写 `device_presence`。在线/离线不混进设备上报字段。
 - **超时判定**：`OfflineSweeper` 每 5 秒扫描 `online = 1 AND last_seen < now - offlineTimeout`（默认 15 秒），命中即置离线并向 `device.status` 推送 `{ device_id, online: false, last_seen, offline_since }`；心跳恢复时推送 `online: true`。只在状态翻转时推送，不随每条心跳发消息。
 - **四态归属**：运行中 / 在线 / 离线 / 故障的派生与展示归 T07，本层只提供在场状态。
-- **接口**：`POST /api/devices/register`、`POST /api/devices/{id}/heartbeat`，走设备令牌策略（请求头 `X-Device-Token`，环境变量 `HELMET_HUB_DEVICE_TOKEN`），不进入人账号角色矩阵；未配置令牌时接口放行并只告警一次，便于本地联调。
-- **策略下发**：注册与心跳响应返回 `heartbeat_interval_ms` / `offline_timeout_ms`；可用 `HELMET_HUB_HEARTBEAT_INTERVAL_MS` / `HELMET_HUB_OFFLINE_TIMEOUT_MS` 覆盖。
+- **接口**：注册走 HTTP `POST /api/devices/register`；心跳走 `ws://…:8080/device` 长连接（`hello` 鉴权后发 `heartbeat`）。设备码由管理员登记在 `device_code` 表（见 §13），不进入人账号角色矩阵；码缺失/未登记/已吊销 → 注册 401、握手 `hello_err`（`UNAUTHORIZED`），码绑定别的设备 → 403 / `FORBIDDEN`。原 `POST /api/devices/{id}/heartbeat` 已删除。
+- **策略下发**：注册响应与 `hello_ok` 返回 `heartbeat_interval_ms` / `offline_timeout_ms`；可用 `HELMET_HUB_HEARTBEAT_INTERVAL_MS` / `HELMET_HUB_OFFLINE_TIMEOUT_MS` 覆盖。
 - **陈旧上报**：不写 `device_status`，但仍刷新在场状态——设备是活着的，只是快照过期。
 
 ## 12. 评估报告（新增，`0005_evaluation.sql`）
@@ -252,3 +278,38 @@ erDiagram
 - **状态映射**：`scored` + 会话运行中 → `provisional`，已结束 → `final`；`insufficient_data` / `scoring_not_defined` → `unavailable` 且 `score_value = null`。报文三值原样保留在报告表，供界面区分“计分未定义”和“数据不足”。
 - **未覆盖字段**：`rule_version` / `model_version` / `valid_event_count` / `coverage` 报文未提供，导入时沿用会话现值，不用 0 覆盖。
 - **只增不改**：`0001`–`0004` 校验和不变。
+
+## 13. 设备码（新增，`0006_device_code.sql`）
+
+设备码是设备钥匙：一台设备一个，由管理员在「设置」登记、查询与吊销；设备接口按码鉴权（`X-Device-Code`），取代已移除的部署级共用令牌。
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `code` | TEXT PK | 设备码，登记时去空格转大写；至少 6 位，仅字母、数字与连字符；推荐 `SYH-XXXX`（`SYH` + 4 位 Crockford Base32 随机字符） |
+| `device_id` | TEXT UNIQUE NULL → `device(device_id)` | 绑定设备；登记时可不绑定；设备删除时置 `NULL`（`ON DELETE SET NULL`） |
+| `created_at` | TEXT | 登记时刻 |
+| `paired_at` | TEXT | 首次按码完成配对的时刻；重复配对不覆盖 |
+
+- **注册即配对**：S1 带码注册时若码未绑定，则绑定到上报的 `device_id` 并置 `paired_at`、把设备置 `paired`；码已绑定别的设备 403；码未登记 401。
+- **鉴权顺序**：`POST /api/devices/register` 先按 `code` 查表（查不到 401），再校验「码绑定设备 == 请求设备」（不符 403）。设备长连接在 `hello` 报文里提交设备码，校验规则相同；码未绑定设备时首次 hello 自动绑定。
+- **吊销**：删除设备码即同时断开绑定设备（`pair_status → unpaired`），设备后续 HTTP 请求 401、在线长连接收到 `kick` 并断开。
+- **不外泄**：`GET /api/devices` / 详情不再返回设备码；`/api/device-codes*` 仅 `admin` 可读写，前端默认掩码显示。
+- **安全**：设备码等同密码，只应经 HTTPS 或可信内网传输，不写日志。
+- **只增不改**：`0001`–`0005` 校验和不变。
+
+## 14. 任务状态版本（新增，`0010_task_state_version.sql`）
+
+- `device_status` 增 `task_state_version`：只在设备 `task_state` 变化时 +1，电量/网络等全量变化不影响；迁移时以 `state_version` 回填。
+- `command` 增 `expected_task_state_version`（可空）：创建指令时只校验此值；`expected_state_version` 降级为诊断记录，不参与校验。
+- 期望任务版本为 `NULL` 时不做版本校验（兼容不带该字段的调用方）。
+- **只增不改**：`0001`–`0009` 校验和不变。
+
+## 15. 设备侧必要信号（新增，`0013_device_signals.sql`）
+
+`device_status` 增 15 列，对应《设备接口必要定义》里当前可实现的设备侧信号：计算板（`board_mem_available_mb` / `board_cpu_load_pct` / `board_platform`）、电源通路（`power_last_session_closed`）、存储挂载（`storage_mounted` / `storage_readonly`）、状态灯（`lamp_send_ok` / `lamp_last_code` / `lamp_effect` / `lamp_seq` / `lamp_lit` / `lamp_color`）、小屏（`screen_heartbeat_ok` / `screen_last_ack_age_ms` / `screen_hb_missed`）。
+
+- **全部可空**：旧设备不发这些字段时存 `NULL`，不加列默认值，避免把“没上报”显示成 0 / false。
+- **`-10000` 不入库**：设备按定义用 `-10000` 表示无值，心跳解析阶段就转成 `NULL`，库里不会出现该值。
+- **布尔存 0/1**：与既有 `hub_reachable` / `cloud_reachable` 一致，仓储层负责与 `boolean | null` 互转。
+- **列约束**：数值列带 `CHECK`（内存、灯序号、应答年龄、未应答次数 ≥ 0；CPU 负载 0–100），布尔列 `IN (0, 1)`。
+- **只增不改**：`0001`–`0012` 校验和不变。

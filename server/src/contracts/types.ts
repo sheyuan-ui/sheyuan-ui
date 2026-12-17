@@ -44,11 +44,77 @@ export interface DeviceStatus {
   hub_reachable: boolean;
   cloud_reachable: boolean;
   task_state: DeviceTaskState;
+  /**
+   * 当前故障快照（去重、顺序无关）：
+   * 阻断 camera_lost / storage_fail / over_temp；
+   * 非阻断 wifi_lost / battery_low。
+   * 未知码原样保留；[] = 明确无故障，null = 设备未上报/未知。
+   */
+  faults: string[] | null;
   storage_free_bytes: number;
+  /** 剩余空间所属分区总容量；旧设备不传为 null */
+  storage_total_bytes: number | null;
+  /** 以下为设备侧必要信号；旧设备不传或传 -10000 哨兵时为 null */
+  /** 计算板可用内存（MB） */
+  board_mem_available_mb: number | null;
+  /** 计算板 CPU 负载（%） */
+  board_cpu_load_pct: number | null;
+  /** 计算板平台标识 */
+  board_platform: string | null;
+  /** 上次会话是否正常关闭 */
+  power_last_session_closed: boolean | null;
+  /** 存储分区是否已挂载 */
+  storage_mounted: boolean | null;
+  /** 存储分区是否只读 */
+  storage_readonly: boolean | null;
+  /** 状态灯：驱动发送是否成功 */
+  lamp_send_ok: boolean | null;
+  /** 状态灯：最近一次下发的灯效码 */
+  lamp_last_code: string | null;
+  /** 状态灯：当前灯效 */
+  lamp_effect: string | null;
+  /** 状态灯：下发序号 */
+  lamp_seq: number | null;
+  /** 状态灯：亮/灭（已下发目标，非物理点亮确认） */
+  lamp_lit: boolean | null;
+  /** 状态灯：灯色 */
+  lamp_color: string | null;
+  /** 小屏：最近一次心跳应答是否正常 */
+  screen_heartbeat_ok: boolean | null;
+  /** 小屏：距上次应答的毫秒数 */
+  screen_last_ack_age_ms: number | null;
+  /** 小屏：连续未应答次数 */
+  screen_hb_missed: number | null;
+  /** 相机：设备节点与左右目归属 */
+  camera_node_map: string | null;
+  /** 相机：左目打开结果 */
+  camera_opened_left: boolean | null;
+  /** 相机：右目打开结果 */
+  camera_opened_right: boolean | null;
+  /** 相机：最近一帧时间戳（单调时钟 ns）；超出 JS 安全整数，按字符串原样保存 */
+  camera_frame_ts_mono_ns: string | null;
+  /** 相机：帧时间戳来源 */
+  camera_ts_source: string | null;
+  /** 电源：K1 长按 3 s 正常关机状态位 */
+  power_normal_off: boolean | null;
+  /** 电源：K1 按住 8 s 强制断电状态位（硬件直断，通常取不到） */
+  power_force_off: boolean | null;
+  /** 播报：通路是否可用 */
+  audio_path_ok: boolean | null;
+  /** 播报：最近一条播报是否成功 */
+  audio_last_play_ok: boolean | null;
+  /** 播报：最近一条播报结果码 */
+  audio_last_play_code: string | null;
+  /** 耳机是否插入 */
+  audio_hp_plugged: boolean | null;
+  /** 配网状态 */
+  network_provision_state: string | null;
   /** 设备上报时刻（UTC），用于离线判定与旧帧标记 */
   last_seen: ISODateTime;
-  /** 乐观锁版本，每次状态变更 +1 */
+  /** 全量状态版本，每次状态变更 +1；仅用于心跳新旧判定 */
   state_version: number;
+  /** 任务状态版本，只在 task_state 变化时 +1；指令下发与回执的前置条件 */
+  task_state_version: number;
 }
 
 /**
@@ -270,8 +336,12 @@ export interface Command {
   command_id: CommandId;
   device_id: DeviceId;
   session_id: SessionId | null;
-  /** 下发时设备的状态版本，不匹配返回 409，防按键与网页同时操作 */
+  /** 指令所属任务；snapshot/sync_time/reboot 为 null */
+  job_id: JobId | null;
+  /** 下发时的全量状态版本，仅作诊断记录，不参与校验 */
   expected_state_version: number;
+  /** 下发时的任务状态版本；与设备当前值不一致返回 409，未提供则不校验 */
+  expected_task_state_version: number | null;
   action: CommandAction;
   issued_at: ISODateTime;
   expires_at: ISODateTime;
@@ -313,6 +383,10 @@ export interface Upload {
   job_id: JobId | null;
   session_id: SessionId | null;
   kind: UploadKind;
+  /** 原始文件名；设备未上报时为 null */
+  file_name: string | null;
+  /** MIME 类型，供附件预览判断；未知为 null */
+  mime_type: string | null;
   size_bytes: number;
   sha256: string;
   progress: UploadProgress;

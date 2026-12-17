@@ -3,6 +3,26 @@ import type { ReactNode } from "react";
 import { styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
 import { useNotification } from "../../contexts/NotificationContext";
+import AsyncState from "../AsyncState/AsyncState";
+import { API_BASE, USE_MOCK } from "../../api/client";
+import {
+  displayState,
+  fetchDeviceSessions,
+  useDevicesFeed,
+  type DeviceSummary,
+} from "../../api/useDevices";
+import { fetchEvents } from "../../api/events";
+import { fetchJob } from "../../api/jobs";
+import { useRequest } from "../../api/useRequest";
+import type {
+  DeviceStateReason,
+  DeviceStatus,
+  DeviceTaskState,
+  Event,
+  ReviewConclusion,
+  Session,
+} from "../../contracts/types";
+import { mockDeviceStatus } from "../../contracts/mock";
 
 type Phase = "running" | "online" | "offline" | "fault";
 type Tone = "ok" | "gold" | "cyan" | "danger" | "dim";
@@ -43,12 +63,13 @@ interface RecentEvent {
 
 /** 设备历史任务记录：详情页只展示最近三次 */
 interface TaskRecord {
+  sessionId?: string;
   /** 任务名称 = 下发时刻-设备号 */
   name: string;
   operator: string;
   start: string;
   events: number;
-  score: number;
+  score: number | null;
 }
 
 interface ManagedDevice {
@@ -74,6 +95,40 @@ interface ManagedDevice {
   /** 最近三次任务记录，新的在前 */
   sessions: TaskRecord[];
   fault?: string;
+  /** 以下字段来自服务端快照，仅真实数据源提供；演示设备由 HARDWARE 表兜底 */
+  faults?: string[] | null;
+  cloudReachable?: boolean | null;
+  wifiSsid?: string | null;
+  storageFreeBytes?: number | null;
+  storageTotalBytes?: number | null;
+  boardMemAvailableMb?: number | null;
+  boardCpuLoadPct?: number | null;
+  boardPlatform?: string | null;
+  powerLastSessionClosed?: boolean | null;
+  storageMounted?: boolean | null;
+  storageReadonly?: boolean | null;
+  lampSendOk?: boolean | null;
+  lampLastCode?: string | null;
+  lampEffect?: string | null;
+  lampSeq?: number | null;
+  lampLit?: boolean | null;
+  lampColor?: string | null;
+  screenHeartbeatOk?: boolean | null;
+  screenLastAckAgeMs?: number | null;
+  screenHbMissed?: number | null;
+  model?: string | null;
+  firmwareVersion?: string | null;
+  wifiConnected?: boolean | null;
+  cameraNodeMap?: string | null;
+  cameraOpenedLeft?: boolean | null;
+  cameraOpenedRight?: boolean | null;
+  powerNormalOff?: boolean | null;
+  powerForceOff?: boolean | null;
+  audioPathOk?: boolean | null;
+  audioLastPlayOk?: boolean | null;
+  audioLastPlayCode?: string | null;
+  audioHpPlugged?: boolean | null;
+  networkProvisionState?: string | null;
 }
 
 const INITIAL_DEVICES: ManagedDevice[] = [
@@ -180,7 +235,6 @@ interface HardwareReading {
   frameAge: string;
   fps: string;
   drop: string;
-  mgmt: string;
   inet: string;
   latency: string;
   firstFrame: string;
@@ -197,7 +251,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "0.3 s",
     fps: "30.0 fps",
     drop: "0.02%",
-    mgmt: "可达",
     inet: "可达",
     latency: "165 ms",
     firstFrame: "0.8 s",
@@ -212,7 +265,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "--",
     fps: "--",
     drop: "--",
-    mgmt: "可达",
     inet: "可达",
     latency: "--",
     firstFrame: "--",
@@ -227,7 +279,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "--",
     fps: "--",
     drop: "--",
-    mgmt: "不可达",
     inet: "不可达",
     latency: "--",
     firstFrame: "--",
@@ -242,7 +293,6 @@ const HARDWARE: Record<string, HardwareReading> = {
     frameAge: "4.2 s",
     fps: "0 fps",
     drop: "--",
-    mgmt: "可达",
     inet: "不可达",
     latency: "--",
     firstFrame: "--",
@@ -259,13 +309,43 @@ const EMPTY_READING: HardwareReading = {
   frameAge: "--",
   fps: "--",
   drop: "--",
-  mgmt: "--",
   inet: "--",
   latency: "--",
   firstFrame: "--",
   shutdown: "--",
   free: "--",
   writeFails: "--",
+};
+
+const reachText = (value: boolean | null | undefined): string =>
+  value === null || value === undefined ? "--" : value ? "可达" : "不可达";
+
+const formatBytes = (bytes: number): string => {
+  const gb = bytes / 1024 ** 3;
+  return `${gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
+};
+
+const formatStorage = (
+  freeBytes: number | null | undefined,
+  totalBytes: number | null | undefined,
+): string => {
+  if (freeBytes === null || freeBytes === undefined) return "--";
+  if (totalBytes === null || totalBytes === undefined || totalBytes <= 0) {
+    return formatBytes(freeBytes);
+  }
+  const pct = Math.round((freeBytes / totalBytes) * 100);
+  return `${formatBytes(freeBytes)} / ${formatBytes(totalBytes)} · ${pct}%`;
+};
+
+/** 演示设备读预置表，真实设备只展示接口确实提供的项，其余保持 -- */
+const readingFor = (device: ManagedDevice): HardwareReading => {
+  const preset = HARDWARE[device.id];
+  if (preset) return preset;
+  return {
+    ...EMPTY_READING,
+    inet: reachText(device.cloudReachable),
+    free: formatStorage(device.storageFreeBytes, device.storageTotalBytes),
+  };
 };
 
 interface SignalItem {
@@ -287,89 +367,211 @@ const readingNum = (text: string) => {
 const badValue = (value: string, bad: string, tone: Tone): Tone | undefined =>
   value === "--" ? "dim" : value === bad ? tone : undefined;
 
-/** 单台设备的信号清单：类别按固定顺序排列 */
+const boolText = (value: boolean | null | undefined, yes: string, no: string): string =>
+  value === null || value === undefined ? "--" : value ? yes : no;
+const numText = (value: number | null | undefined, unit = ""): string =>
+  value === null || value === undefined ? "--" : `${value}${unit}`;
+const textValue = (value: string | null | undefined): string =>
+  value === null || value === undefined || value === "" ? "--" : value;
+
+/** 设备没发的信号整行去掉，整组为空则该组不出现，避免真实设备显示一片 -- */
+const presentOnly = (items: SignalItem[]): SignalItem[] =>
+  items.filter((item) => item.value !== "--");
+
+/**
+ * 单台设备的信号清单：类别按固定顺序排列。
+ * 演示设备展示预置表里的计算板/相机/推流信号；
+ * 真实设备只展示心跳确实带回的信号，没发的组不出现。
+ */
 const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
-  const h = HARDWARE[device.id] ?? EMPTY_READING;
-  const temp = readingNum(h.temp);
+  const preset = HARDWARE[device.id];
+  const h = readingFor(device);
   const freePct = h.free.includes("·") ? readingNum(h.free.split("·")[1]) : null;
-  const writeFails = readingNum(h.writeFails);
-  const battery = device.battery;
-  return [
-    {
-      key: "board",
-      label: "计算板",
-      items: [
-        { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
-        { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
-        { label: "推理耗时", value: h.infer },
-      ],
-    },
-    {
-      key: "camera",
-      label: "相机",
-      items: [
+  const groups: SignalGroup[] = [];
+
+  const boardItems = presentOnly([
+    { label: "型号", value: textValue(device.model) },
+    { label: "平台", value: textValue(device.boardPlatform) },
+    { label: "固件版本", value: textValue(device.firmwareVersion) },
+    { label: "CPU 负载", value: numText(device.boardCpuLoadPct, "%") },
+    { label: "可用内存", value: numText(device.boardMemAvailableMb, " MB") },
+  ]);
+  if (preset) {
+    const temp = readingNum(h.temp);
+    boardItems.unshift(
+      { label: "校时状态", value: h.clock, tone: badValue(h.clock, "未同步", "gold") },
+      { label: "板温", value: h.temp, tone: temp !== null && temp >= 60 ? "gold" : undefined },
+      { label: "推理耗时", value: h.infer },
+    );
+  }
+  if (boardItems.length > 0) {
+    groups.push({ key: "board", label: "计算板", items: boardItems });
+  }
+
+  const leftOpen = boolText(device.cameraOpenedLeft, "成功", "失败");
+  const rightOpen = boolText(device.cameraOpenedRight, "成功", "失败");
+  const nodeMap = device.cameraNodeMap;
+  const cameraItems: SignalItem[] = preset
+    ? [
         { label: "末帧年龄", value: h.frameAge },
         { label: "帧率", value: h.fps, tone: h.fps === "0 fps" ? "danger" : undefined },
         { label: "丢帧率", value: h.drop },
-      ],
-    },
-    {
-      key: "network",
-      label: "网络",
-      items: [
-        { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
-        { label: "管理服务可达", value: h.mgmt, tone: badValue(h.mgmt, "不可达", "gold") },
-        { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
-      ],
-    },
-    {
+      ]
+    : [];
+  cameraItems.push(
+    ...presentOnly([
+      {
+        label: "相机接入",
+        value: nodeMap ? nodeMap : nodeMap === "" ? "未接入" : "--",
+        tone: nodeMap === "" ? "danger" : undefined,
+      },
+      { label: "左目打开", value: leftOpen, tone: badValue(leftOpen, "失败", "danger") },
+      { label: "右目打开", value: rightOpen, tone: badValue(rightOpen, "失败", "danger") },
+    ]),
+  );
+  if (cameraItems.length > 0) {
+    groups.push({ key: "camera", label: "相机", items: cameraItems });
+  }
+
+  const ssid = textValue(device.wifiSsid);
+  const provision = textValue(device.networkProvisionState);
+  const wifiConnected = device.wifiConnected ?? null;
+  groups.push({
+    key: "network",
+    label: "网络",
+    items: [
+      ...(wifiConnected === null
+        ? []
+        : [
+            {
+              label: "Wi-Fi 连接",
+              value: wifiConnected ? "已连接" : "未连接",
+              tone: wifiConnected ? undefined : ("danger" as const),
+            },
+          ]),
+      ...(ssid === "--" ? [] : [{ label: "Wi-Fi 名称", value: ssid }]),
+      { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
+      { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
+      ...(provision === "--" ? [] : [{ label: "配网状态", value: provision }]),
+    ],
+  });
+
+  if (preset) {
+    groups.push({
       key: "stream",
       label: "预览推流",
       items: [
         { label: "端到端延迟", value: h.latency },
         { label: "首帧时间", value: h.firstFrame },
       ],
-    },
-    {
-      key: "battery",
-      label: "电池",
-      items: [
-        {
-          label: "电量",
-          value: battery === null ? "--" : `${battery}%`,
-          tone: battery === null ? "dim" : battery < 10 ? "danger" : battery < 45 ? "gold" : undefined,
-        },
-      ],
-    },
-    {
-      key: "power",
-      label: "电源通路",
-      items: [
+    });
+  }
+
+  groups.push({
+    key: "battery",
+    label: "电池",
+    items: [
+      {
+        label: "电量",
+        value: device.battery === null ? "--" : `${device.battery}%`,
+        tone:
+          device.battery === null
+            ? "dim"
+            : device.battery < 10
+              ? "danger"
+              : device.battery < 45
+                ? "gold"
+                : undefined,
+      },
+    ],
+  });
+
+  const shutdown = boolText(device.powerLastSessionClosed, "正常", "异常");
+  const powerItems: SignalItem[] = preset
+    ? [
         {
           label: "上次是否正常关闭",
           value: h.shutdown,
           tone: h.shutdown === "异常" ? "danger" : h.shutdown === "未知" ? "dim" : undefined,
         },
-      ],
-    },
+      ]
+    : presentOnly([
+        { label: "上次是否正常关闭", value: shutdown, tone: badValue(shutdown, "异常", "danger") },
+      ]);
+  powerItems.push(
+    ...presentOnly([
+      { label: "长按 3 s 正常关机", value: boolText(device.powerNormalOff, "是", "否") },
+      { label: "按住 8 s 强制断电", value: boolText(device.powerForceOff, "是", "否") },
+    ]),
+  );
+  if (powerItems.length > 0) {
+    groups.push({ key: "power", label: "电源通路", items: powerItems });
+  }
+
+  const storageItems: SignalItem[] = [
     {
-      key: "storage",
-      label: "存储",
-      items: [
-        {
-          label: "剩余空间",
-          value: h.free,
-          tone: freePct !== null && freePct < 20 ? (freePct < 10 ? "danger" : "gold") : undefined,
-        },
-        { label: "待上传量", value: device.pendingSize },
-        {
-          label: "写盘失败次数",
-          value: h.writeFails,
-          tone: writeFails !== null && writeFails > 0 ? "danger" : undefined,
-        },
-      ],
+      label: "剩余空间",
+      value: h.free,
+      tone: freePct !== null && freePct < 20 ? (freePct < 10 ? "danger" : "gold") : undefined,
     },
+    // 设备心跳与服务端都没有待上传量字段，真实模式不拿 0 顶替
+    { label: "待上传量", value: USE_MOCK ? device.pendingSize : "--" },
   ];
+  if (preset) {
+    const writeFails = readingNum(h.writeFails);
+    storageItems.push({
+      label: "写盘失败次数",
+      value: h.writeFails,
+      tone: writeFails !== null && writeFails > 0 ? "danger" : undefined,
+    });
+  }
+  const mounted = boolText(device.storageMounted, "已挂载", "未挂载");
+  const readonly = boolText(device.storageReadonly, "只读", "可写");
+  storageItems.push(
+    ...presentOnly([
+      { label: "分区挂载", value: mounted, tone: badValue(mounted, "未挂载", "danger") },
+      { label: "分区读写", value: readonly, tone: badValue(readonly, "只读", "gold") },
+    ]),
+  );
+  groups.push({ key: "storage", label: "存储", items: storageItems });
+
+  const sendOk = boolText(device.lampSendOk, "成功", "失败");
+  const lampItems = presentOnly([
+    { label: "下发是否成功", value: sendOk, tone: badValue(sendOk, "失败", "danger") },
+    { label: "最近灯效码", value: textValue(device.lampLastCode) },
+    { label: "当前灯效", value: textValue(device.lampEffect) },
+    { label: "亮灭", value: boolText(device.lampLit, "亮", "灭") },
+    { label: "灯色", value: textValue(device.lampColor) },
+    { label: "下发序号", value: numText(device.lampSeq) },
+  ]);
+  if (lampItems.length > 0) {
+    groups.push({ key: "lamp", label: "状态灯", items: lampItems });
+  }
+
+  const screenOk = boolText(device.screenHeartbeatOk, "正常", "异常");
+  const missed = device.screenHbMissed ?? null;
+  const screenItems = presentOnly([
+    { label: "心跳应答", value: screenOk, tone: badValue(screenOk, "异常", "danger") },
+    { label: "距上次应答", value: numText(device.screenLastAckAgeMs, " ms") },
+    { label: "连续未应答次数", value: numText(missed), tone: missed !== null && missed > 0 ? "gold" : undefined },
+  ]);
+  if (screenItems.length > 0) {
+    groups.push({ key: "screen", label: "小屏", items: screenItems });
+  }
+
+  const audioPath = boolText(device.audioPathOk, "可用", "不可用");
+  const audioPlay = boolText(device.audioLastPlayOk, "成功", "失败");
+  const audioItems = presentOnly([
+    { label: "播报通路", value: audioPath, tone: badValue(audioPath, "不可用", "gold") },
+    { label: "最近播报", value: audioPlay, tone: badValue(audioPlay, "失败", "danger") },
+    { label: "播报结果码", value: textValue(device.audioLastPlayCode) },
+    { label: "耳机插入", value: boolText(device.audioHpPlugged, "已插入", "未插入") },
+  ]);
+  if (audioItems.length > 0) {
+    groups.push({ key: "audio", label: "音频", items: audioItems });
+  }
+
+  return groups;
 };
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
@@ -385,7 +587,221 @@ const wifiText = (rssi: number | null) => {
 const heartbeatText = (d: ManagedDevice) =>
   d.heartbeatAt ? `${d.heartbeatAgo} · ${d.heartbeatAt}` : d.heartbeatAgo;
 
+const TASK_STATE_LABEL: Record<DeviceTaskState, string> = {
+  idle: "空闲",
+  starting: "启动中",
+  recording: "录制中",
+  paused: "已暂停",
+  stopping: "停止中",
+  error: "异常停机",
+};
+
+const FAULT_TEXT: Partial<Record<DeviceStateReason, string>> = {
+  device_error: "设备上报异常",
+  hub_unreachable: "管理服务不可达",
+};
+
+const FAULT_LABEL: Record<string, string> = {
+  camera_lost: "相机断开",
+  storage_fail: "存储故障",
+  over_temp: "设备过热",
+  wifi_lost: "Wi-Fi 断开",
+  battery_low: "电量过低",
+  storage_low: "存储空间不足",
+  self_test_failed: "自检失败",
+  headset_disconnected: "头盔未连接",
+};
+
+const BLOCKING_FAULTS = new Set(["camera_lost", "storage_fail", "over_temp"]);
+
+const faultLabel = (code: string): string =>
+  FAULT_LABEL[code] ?? `未识别故障（${code}）`;
+
+const hasBlockingFault = (faults?: string[] | null): boolean =>
+  faults?.some((code) => BLOCKING_FAULTS.has(code)) ?? false;
+
+/** 阻断/非阻断分组展示；未知码归入非阻断并保留原码，避免被吞掉。 */
+const formatFaults = (faults: string[]): string => {
+  const blocking = faults.filter((code) => BLOCKING_FAULTS.has(code));
+  const other = faults.filter((code) => !BLOCKING_FAULTS.has(code));
+  const parts: string[] = [];
+  if (blocking.length > 0) parts.push(`阻断：${blocking.map(faultLabel).join("、")}`);
+  if (other.length > 0) parts.push(`非阻断：${other.map(faultLabel).join("、")}`);
+  return parts.join("；");
+};
+
+const formatClock = (iso: string | null): string => {
+  if (iso === null) return "--";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "--" : clock(d);
+};
+
+const formatAgo = (iso: string | null): string => {
+  if (iso === null) return "--";
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 2000) return "刚刚";
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec} 秒前`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分 ${sec % 60} 秒前`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) return `${hour} 小时 ${min % 60} 分前`;
+  return `${Math.floor(hour / 24)} 天前`;
+};
+
+/** 心跳快照 → 页面信号字段；没发的字段一律 null，由信号区按「没发就不显示」处理 */
+const statusFields = (status: DeviceStatus | null | undefined) => ({
+  cloudReachable: status?.cloud_reachable ?? null,
+  wifiSsid: status?.wifi.ssid ?? null,
+  wifiConnected: status?.wifi.connected ?? null,
+  storageFreeBytes: status?.storage_free_bytes ?? null,
+  storageTotalBytes: status?.storage_total_bytes ?? null,
+  boardMemAvailableMb: status?.board_mem_available_mb ?? null,
+  boardCpuLoadPct: status?.board_cpu_load_pct ?? null,
+  boardPlatform: status?.board_platform ?? null,
+  model: status?.model ?? null,
+  firmwareVersion: status?.firmware_version ?? null,
+  powerLastSessionClosed: status?.power_last_session_closed ?? null,
+  powerNormalOff: status?.power_normal_off ?? null,
+  powerForceOff: status?.power_force_off ?? null,
+  storageMounted: status?.storage_mounted ?? null,
+  storageReadonly: status?.storage_readonly ?? null,
+  lampSendOk: status?.lamp_send_ok ?? null,
+  lampLastCode: status?.lamp_last_code ?? null,
+  lampEffect: status?.lamp_effect ?? null,
+  lampSeq: status?.lamp_seq ?? null,
+  lampLit: status?.lamp_lit ?? null,
+  lampColor: status?.lamp_color ?? null,
+  screenHeartbeatOk: status?.screen_heartbeat_ok ?? null,
+  screenLastAckAgeMs: status?.screen_last_ack_age_ms ?? null,
+  screenHbMissed: status?.screen_hb_missed ?? null,
+  cameraNodeMap: status?.camera_node_map ?? null,
+  cameraOpenedLeft: status?.camera_opened_left ?? null,
+  cameraOpenedRight: status?.camera_opened_right ?? null,
+  audioPathOk: status?.audio_path_ok ?? null,
+  audioLastPlayOk: status?.audio_last_play_ok ?? null,
+  audioLastPlayCode: status?.audio_last_play_code ?? null,
+  audioHpPlugged: status?.audio_hp_plugged ?? null,
+  networkProvisionState: status?.network_provision_state ?? null,
+});
+
+/** 演示设备的心跳样例：让演示页也能看到全部信号分组；离线设备没有快照 */
+const mockStatusFor = (device: ManagedDevice): DeviceStatus | null => {
+  if (device.phase === "offline") return null;
+  const fault = device.phase === "fault";
+  return {
+    ...mockDeviceStatus,
+    device_id: device.id,
+    battery_pct: device.battery,
+    wifi: {
+      connected: device.rssi !== null,
+      ssid: device.rssi === null ? null : mockDeviceStatus.wifi.ssid,
+      rssi_dbm: device.rssi,
+    },
+    task_state: device.phase === "running" ? "recording" : fault ? "error" : "idle",
+    storage_readonly: fault,
+    last_seen: new Date().toISOString(),
+  };
+};
+
+/** 服务端 DeviceSummary → 页面视图模型；未接的字段保持空值，不拿演示数据顶替。 */
+const fromSummary = (summary: DeviceSummary): ManagedDevice => {
+  const { status } = summary;
+  const phase = displayState(summary);
+  const stale = phase === "offline" || phase === "fault";
+  const faults = status?.faults ?? null;
+  return {
+    id: summary.device_id,
+    alias: summary.alias ?? "未设置位置",
+    paired: summary.pair_status === "paired",
+    phase,
+    battery: status?.battery_pct ?? null,
+    rssi: status?.wifi.rssi_dbm ?? null,
+    heartbeatAgo: formatAgo(summary.runtime.last_seen),
+    heartbeatAt:
+      phase === "offline"
+        ? formatClock(summary.runtime.offline_since ?? summary.runtime.last_seen)
+        : "",
+    task:
+      phase === "offline"
+        ? "已离线"
+        : phase === "fault"
+          ? "故障停机"
+          : status === null
+            ? "空闲"
+            : TASK_STATE_LABEL[status.task_state],
+    score: null,
+    reviewPending: 0,
+    videoAt: stale ? formatClock(status?.last_seen ?? summary.runtime.last_seen) : "--",
+    pendingFiles: 0,
+    pendingSize: "0",
+    recentEvents: [],
+    sessions: [],
+    fault:
+      phase === "fault"
+        ? (faults === null
+            ? `${FAULT_TEXT[summary.runtime.reason] ?? "设备异常"}（未提供故障明细）`
+            : faults.length > 0
+              ? formatFaults(faults)
+              : (FAULT_TEXT[summary.runtime.reason] ?? "设备异常"))
+        : undefined,
+    faults,
+    ...statusFields(status),
+  };
+};
+
 /* ---------- 页面骨架 ---------- */
+
+const REVIEW_TONE: Record<ReviewConclusion, Tone> = {
+  pending: "gold",
+  confirmed: "ok",
+  rejected: "danger",
+  supplemented: "dim",
+};
+
+const REVIEW_LABEL: Record<ReviewConclusion, string> = {
+  pending: "待复核",
+  confirmed: "有效",
+  rejected: "无效",
+  supplemented: "无法判定",
+};
+
+/** 会话开始时间 → 任务名称时间戳与展示用开始时间（今天用「今日」） */
+const stampOf = (iso: string): { stamp: string; start: string } => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { stamp: "--------", start: "--" };
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return {
+    stamp: `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}`,
+    start: sameDay ? `今日 ${hm}` : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`,
+  };
+};
+
+/** 服务端会话 → 最近任务记录行；评分与有效事件数取自会话自身，不推算 */
+const sessionRecords = (
+  sessions: Session[],
+  ownerByJob: ReadonlyMap<string, string>,
+): TaskRecord[] =>
+  sessions.slice(0, 3).map((item) => {
+    const at = stampOf(item.started_at);
+    return {
+      sessionId: item.session_id,
+      name: `${at.stamp}-${item.device_id}`,
+      operator: ownerByJob.get(item.job_id) ?? "--",
+      start: at.start,
+      events: item.score.valid_event_count,
+      score: item.score.value,
+    };
+  });
+
+const recentEventRows = (events: Event[]): RecentEvent[] =>
+  events.slice(0, 5).map((event) => ({
+    at: formatClock(event.time.utc),
+    action: event.action,
+    result: REVIEW_LABEL[event.review.conclusion],
+    tone: REVIEW_TONE[event.review.conclusion],
+  }));
 
 const Page = styled("div")(({ theme }) => ({
   flex: 1,
@@ -630,6 +1046,28 @@ const StatusChip = styled("span")<{ $tone: Tone }>(({ $tone }) => {
     },
   };
 });
+
+/** 卡片右上角：运行状态与配对状态各一枚，与顶栏、配对页口径一致 */
+const CardStatus = styled("div")({
+  display: "flex",
+  flexDirection: "column",
+  alignItems: "flex-end",
+  gap: 4,
+  flexShrink: 0,
+});
+
+const PairChip = styled("span")<{ $paired: boolean }>(({ $paired }) => ({
+  display: "inline-flex",
+  alignItems: "center",
+  height: 17,
+  padding: "0 6px",
+  borderRadius: 5,
+  border: `1px solid ${($paired ? HUD.ok : HUD.gold)}40`,
+  color: $paired ? HUD.ok : HUD.gold,
+  fontSize: 9.5,
+  letterSpacing: 0.3,
+  whiteSpace: "nowrap",
+}));
 
 const CardMeta = styled("div")({
   display: "flex",
@@ -1044,6 +1482,14 @@ const EventsHead = styled("span")({
   fontWeight: 600,
   letterSpacing: 0.3,
   color: HUD.text,
+  "& > span": {
+    marginLeft: 8,
+    fontFamily: MONO,
+    fontSize: 10.5,
+    fontWeight: 400,
+    letterSpacing: 0.2,
+    color: HUD.textDim,
+  },
 });
 
 const EventList = styled("div")({
@@ -1170,10 +1616,11 @@ const SignalRow = styled("div")({
 
 const SessionTable = styled("table")(({ theme }) => ({
   width: "100%",
+  tableLayout: "fixed",
   borderCollapse: "collapse",
   fontVariantNumeric: "tabular-nums",
   "& th": {
-    padding: "7px 13px 6px",
+    padding: "7px 10px 6px",
     textAlign: "left",
     fontSize: 10.5,
     fontWeight: 500,
@@ -1181,15 +1628,26 @@ const SessionTable = styled("table")(({ theme }) => ({
     color: HUD.textDim,
     borderBottom: `1px solid ${theme.palette.divider}`,
     whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
   "& td": {
-    padding: "9px 13px",
+    padding: "9px 10px",
     fontSize: 11.5,
     letterSpacing: 0.3,
     color: HUD.text,
     borderBottom: `1px solid ${HUD.lineSoft}`,
     whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
+  // 任务名称吃掉剩余宽度，其余四列定宽；长内容省略，不再把表撑出面板
+  "& th:nth-of-type(2)": { width: 84 },
+  "& th:nth-of-type(3)": { width: 96 },
+  "& th:nth-of-type(4)": { width: 68 },
+  "& th:nth-of-type(5)": { width: 56 },
+  "& th:first-of-type, & td:first-of-type": { paddingLeft: 13 },
+  "& th:last-of-type, & td:last-of-type": { paddingRight: 13 },
   "& tbody tr:last-of-type td": { borderBottom: "none" },
   "& td.mono": { fontFamily: MONO, fontSize: 11, letterSpacing: 0.2 },
   "& td.num": { fontFamily: MONO, fontSize: 12, letterSpacing: 0.2 },
@@ -1206,11 +1664,27 @@ const SessionEmpty = styled("span")({
 
 export default function DevicePage() {
   const { notify } = useNotification();
-  const [devices, setDevices] = useState<ManagedDevice[]>(INITIAL_DEVICES);
+  const feed = useDevicesFeed(!USE_MOCK);
+  /** 演示模式的本地状态；真实模式由接口驱动 */
+  const [mockDevices, setMockDevices] = useState<ManagedDevice[]>(() =>
+    INITIAL_DEVICES.map((device) => ({ ...device, ...statusFields(mockStatusFor(device)) })),
+  );
+  const [mockSyncedAt, setMockSyncedAt] = useState(() => clock());
+  const liveDevices = useMemo(
+    () => (feed.devices ?? []).map(fromSummary),
+    [feed.devices],
+  );
+  const devices = USE_MOCK ? mockDevices : liveDevices;
+  const syncedAt = USE_MOCK
+    ? mockSyncedAt
+    : feed.syncedAt === null
+      ? "--"
+      : clock(feed.syncedAt);
+  const serviceHost = API_BASE.length > 0 ? API_BASE : window.location.origin;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [channel, setChannel] = useState<Channel>("left");
   const [refreshing, setRefreshing] = useState(false);
-  const [syncedAt, setSyncedAt] = useState(() => clock());
+  const busy = USE_MOCK ? refreshing : feed.refreshing;
   /** 单路详情信号类别的展开状态；默认全部收起 */
   const [openSignals, setOpenSignals] = useState<Record<string, boolean>>({});
   const refreshTimer = useRef<number | null>(null);
@@ -1240,12 +1714,52 @@ export default function DevicePage() {
 
   const selected = devices.find((d) => d.id === selectedId) ?? null;
 
+  /** 单台详情：任务记录、待复核数、最近事件都按设备回查服务端 */
+  const sessionsReq = useRequest(
+    (signal) =>
+      selectedId ? fetchDeviceSessions(selectedId, 20, signal) : Promise.resolve([]),
+    { enabled: !USE_MOCK && selectedId !== null, key: selectedId ?? "" },
+  );
+
+  const sessionList = sessionsReq.data ?? [];
+  /** 待复核与最近事件只算最近一次会话，旧任务的记录不再混在当前任务旁 */
+  const latestSessionId = sessionList[0]?.session_id ?? null;
+  const jobIds = sessionList.slice(0, 3).map((item) => item.job_id);
+  const ownersReq = useRequest(
+    (signal) =>
+      Promise.all(jobIds.map((jobId) => fetchJob(jobId, signal).catch(() => null))),
+    { enabled: !USE_MOCK && jobIds.length > 0, key: jobIds.join(",") },
+  );
+  const pendingReq = useRequest(
+    (signal) =>
+      fetchEvents(
+        { session_id: latestSessionId as string, review: "pending", page_size: 1 },
+        signal,
+      ),
+    {
+      enabled: !USE_MOCK && latestSessionId !== null,
+      key: `pending:${latestSessionId ?? ""}`,
+    },
+  );
+  const eventsReq = useRequest(
+    (signal) =>
+      fetchEvents({ session_id: latestSessionId as string, page_size: 5 }, signal),
+    {
+      enabled: !USE_MOCK && latestSessionId !== null,
+      key: `events:${latestSessionId ?? ""}`,
+    },
+  );
+
   const handleRefresh = () => {
-    if (refreshing) return;
+    if (busy) return;
+    if (!USE_MOCK) {
+      void feed.reload();
+      return;
+    }
     setRefreshing(true);
     refreshTimer.current = window.setTimeout(() => {
-      setSyncedAt(clock());
-      setDevices((prev) =>
+      setMockSyncedAt(clock());
+      setMockDevices((prev) =>
         prev.map((d) =>
           d.phase === "running" || d.phase === "online"
             ? { ...d, heartbeatAgo: "刚刚", videoAt: "刚刚" }
@@ -1260,6 +1774,58 @@ export default function DevicePage() {
   if (selected) {
     const canPreview = selected.phase === "running";
     const stale = selected.phase === "offline";
+    const ownerByJob = new Map<string, string>();
+    for (const job of ownersReq.data ?? []) {
+      if (job !== null) ownerByJob.set(job.job_id, job.owner_name);
+    }
+    const sessionRows = USE_MOCK ? selected.sessions : sessionRecords(sessionList, ownerByJob);
+    const eventRows = USE_MOCK ? selected.recentEvents : recentEventRows(eventsReq.data?.items ?? []);
+    const pendingText = USE_MOCK
+      ? `${selected.reviewPending} 条`
+      : latestSessionId === null
+        ? sessionsReq.loading
+          ? "--"
+          : "0 条"
+        : pendingReq.data
+          ? `${pendingReq.data.total} 条`
+          : "--";
+
+    const signalGroups = signalGroupsFor(selected);
+
+    const renderSignalRows = (group: SignalGroup) => (
+      <SignalList>
+        {group.items.map((item) => (
+          <SignalRow key={item.label}>
+            <span>{item.label}</span>
+            <b style={item.tone ? { color: TONE_COLOR[item.tone] } : undefined}>
+              {item.value}
+            </b>
+          </SignalRow>
+        ))}
+      </SignalList>
+    );
+
+    const renderSignalGroup = (group: SignalGroup) => {
+      const open = Boolean(openSignals[group.key]);
+      return (
+        <SignalGroup key={group.key}>
+          <SignalHead
+            type="button"
+            aria-expanded={open}
+            onClick={() =>
+              setOpenSignals((prev) => ({
+                ...prev,
+                [group.key]: !prev[group.key],
+              }))
+            }
+          >
+            <span>{group.label}</span>
+            <SignalTri $open={open} />
+          </SignalHead>
+          {open && renderSignalRows(group)}
+        </SignalGroup>
+      );
+    };
 
     return (
       <Page ref={pageRef}>
@@ -1292,11 +1858,11 @@ export default function DevicePage() {
             </StripCell>
             <StripCell>
               <span className="label">待上传</span>
-              <b>{selected.pendingFiles} 个</b>
+              <b>{USE_MOCK ? `${selected.pendingFiles} 个` : "--"}</b>
             </StripCell>
             <StripCell>
               <span className="label">待复核</span>
-              <b>{selected.reviewPending} 条</b>
+              <b>{pendingText}</b>
             </StripCell>
           </StatusStrip>
 
@@ -1389,31 +1955,39 @@ export default function DevicePage() {
                 <h3>最近任务记录</h3>
                 <span>最近 3 次任务</span>
               </InfoHead>
-              {selected.sessions.length > 0 ? (
+              {sessionRows.length > 0 ? (
                 <SessionTable>
                   <thead>
                     <tr>
                       <th>任务名称</th>
                       <th>负责人</th>
                       <th>开始</th>
-                      <th>事件</th>
+                      <th>有效事件</th>
                       <th>评分</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {selected.sessions.slice(0, 3).map((s) => (
-                      <tr key={s.name}>
+                    {sessionRows.slice(0, 3).map((s) => (
+                      <tr key={s.sessionId ?? s.name}>
                         <td className="mono">{s.name}</td>
                         <td>{s.operator}</td>
                         <td>{s.start}</td>
                         <td className="num">{s.events}</td>
-                        <td className="num">{s.score}</td>
+                        <td className="num">{s.score ?? "--"}</td>
                       </tr>
                     ))}
                   </tbody>
                 </SessionTable>
               ) : (
-                <SessionEmpty>暂无任务记录</SessionEmpty>
+                <SessionEmpty>
+                  {USE_MOCK
+                    ? "暂无任务记录"
+                    : sessionsReq.loading
+                      ? "正在载入任务记录"
+                      : sessionsReq.error
+                        ? "任务记录载入失败"
+                        : "暂无任务记录"}
+                </SessionEmpty>
               )}
             </Panel>
 
@@ -1438,50 +2012,20 @@ export default function DevicePage() {
                 </InfoGrid>
 
                 <SignalGroups>
-                  {signalGroupsFor(selected).map((group) => {
-                    const open = Boolean(openSignals[group.key]);
-                    return (
-                      <SignalGroup key={group.key}>
-                        <SignalHead
-                          type="button"
-                          aria-expanded={open}
-                          onClick={() =>
-                            setOpenSignals((prev) => ({
-                              ...prev,
-                              [group.key]: !prev[group.key],
-                            }))
-                          }
-                        >
-                          <span>{group.label}</span>
-                          <SignalTri $open={open} />
-                        </SignalHead>
-                        {open && (
-                          <SignalList>
-                            {group.items.map((item) => (
-                              <SignalRow key={item.label}>
-                                <span>{item.label}</span>
-                                <b
-                                  style={
-                                    item.tone ? { color: TONE_COLOR[item.tone] } : undefined
-                                  }
-                                >
-                                  {item.value}
-                                </b>
-                              </SignalRow>
-                            ))}
-                          </SignalList>
-                        )}
-                      </SignalGroup>
-                    );
-                  })}
+                  {signalGroups.map(renderSignalGroup)}
                 </SignalGroups>
 
                 <PanelBottom>
                   <EventsBlock>
-                    <EventsHead>最近事件</EventsHead>
-                    {selected.recentEvents.length > 0 ? (
+                    <EventsHead>
+                      最近事件
+                      {!USE_MOCK && sessionRows[0] !== undefined && (
+                        <span>{sessionRows[0].name}</span>
+                      )}
+                    </EventsHead>
+                    {eventRows.length > 0 ? (
                       <EventList>
-                        {selected.recentEvents.map((e) => (
+                        {eventRows.map((e) => (
                           <EventRow key={`${e.at}-${e.action}`}>
                             <EventTime>{e.at}</EventTime>
                             <EventAction>{e.action}</EventAction>
@@ -1491,9 +2035,15 @@ export default function DevicePage() {
                       </EventList>
                     ) : (
                       <EventEmpty>
-                        {selected.phase === "running"
-                          ? "暂无事件记录"
-                          : "停机后无新增事件"}
+                        {USE_MOCK
+                          ? selected.phase === "running"
+                            ? "暂无事件记录"
+                            : "停机后无新增事件"
+                          : eventsReq.loading
+                            ? "正在载入事件"
+                            : eventsReq.error
+                              ? "事件载入失败"
+                              : "暂无事件记录"}
                       </EventEmpty>
                     )}
                   </EventsBlock>
@@ -1502,6 +2052,12 @@ export default function DevicePage() {
                     <Notice $tone="gold">
                       <b>非实时</b>
                       设备已离线，画面与数值为最后一次上报。
+                    </Notice>
+                  )}
+                  {selected.phase !== "fault" && (selected.faults?.length ?? 0) > 0 && (
+                    <Notice $tone={hasBlockingFault(selected.faults) ? "danger" : "gold"}>
+                      <b>{hasBlockingFault(selected.faults) ? "阻断故障" : "设备告警"}</b>
+                      {formatFaults(selected.faults ?? [])}；任务是否继续以设备上报的任务状态为准。
                     </Notice>
                   )}
                   {selected.phase === "fault" && (
@@ -1526,13 +2082,12 @@ export default function DevicePage() {
           <div>
             <h1>设备总览</h1>
             <p>
-              当前现场管理入口 <b>http://192.168.31.20:8080</b> · iPad 现场管理服务 ·
-              局域网已连接 · 最近同步 {syncedAt}
+              现场管理服务 <b>{serviceHost}</b> · 最近同步 {syncedAt}
             </p>
           </div>
           <Actions>
-            <ActionBtn type="button" onClick={handleRefresh} disabled={refreshing}>
-              {refreshing ? "刷新中…" : "刷新设备"}
+            <ActionBtn type="button" onClick={handleRefresh} disabled={busy}>
+              {busy ? "刷新中…" : "刷新设备"}
             </ActionBtn>
           </Actions>
         </PageHead>
@@ -1551,14 +2106,22 @@ export default function DevicePage() {
             <b>{counts.fault}</b> 故障
           </CountChip>
           <SummaryHint>
-            V1 试验规模 4 台 · 仅运行中设备可点进单台详情
+            当前 {devices.length} 台 · 在线设备可点进单台详情
           </SummaryHint>
         </SummaryRow>
 
-        <Grid>
-          {devices.map((d) => {
+        <AsyncState
+          loading={!USE_MOCK && feed.loading}
+          error={USE_MOCK ? null : feed.error}
+          onRetry={USE_MOCK ? undefined : () => void feed.reload()}
+          empty={!USE_MOCK && feed.devices !== null && devices.length === 0}
+          emptyText="暂无设备 · 等待设备注册"
+          loadingText="正在读取设备列表"
+        >
+          <Grid>
+            {devices.map((d) => {
             const meta = PHASE_META[d.phase];
-            const enterable = d.phase === "running";
+            const enterable = d.phase !== "offline";
             const wifi = d.rssi === null ? "--" : `${d.rssi} dBm`;
             const pendingText =
               d.pendingSize === "0"
@@ -1622,7 +2185,12 @@ export default function DevicePage() {
                             : "无位置"}
                       </span>
                     </DevName>
-                    <StatusChipView phase={d.phase} />
+                    <CardStatus>
+                      <StatusChipView phase={d.phase} />
+                      <PairChip $paired={d.paired}>
+                        {d.paired ? "已配对" : "未配对"}
+                      </PairChip>
+                    </CardStatus>
                   </CardHead>
 
                   <CardMeta>
@@ -1651,6 +2219,17 @@ export default function DevicePage() {
                               ? "空闲"
                               : "暂无任务"}
                         </span>
+                        {(d.faults?.length ?? 0) > 0 && (
+                          <span
+                            style={{
+                              color: hasBlockingFault(d.faults)
+                                ? TONE_COLOR.danger
+                                : TONE_COLOR.gold,
+                            }}
+                          >
+                            {formatFaults(d.faults ?? [])}
+                          </span>
+                        )}
                         <span>{pendingText}</span>
                       </>
                     )}
@@ -1668,7 +2247,8 @@ export default function DevicePage() {
               </DeviceCard>
             );
           })}
-        </Grid>
+          </Grid>
+        </AsyncState>
       </Shell>
     </Page>
   );

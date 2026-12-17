@@ -13,15 +13,17 @@ import { nowIso } from "../db/time.ts";
 import { gatewayFromEnv, type MediaGateway } from "../preview/gateway.ts";
 import { createRepositories } from "../repos/index.ts";
 import { DEMO_HTML } from "./demo.ts";
+import { createDeviceGateway } from "./device-gateway.ts";
+import { DEVICE_SIM_HTML } from "./device-sim.ts";
 import { registerAllRoutes } from "./handlers/index.ts";
 import { readHeader } from "./headers.ts";
 import { Hub } from "./hub.ts";
 import { HttpError, toErrorPayload } from "./http-errors.ts";
 import { recordAccessDenied } from "./middleware/audit.ts";
 import { enforcePolicy, isDeviceRoute, requiredPolicy } from "./middleware/roles.ts";
-import { Router, type RequestContext, type RouteResult } from "./router.ts";
+import { Router, type DeviceCodeContext, type RequestContext, type RouteResult } from "./router.ts";
 import { SignalChannel } from "./signal.ts";
-import { createOfflineSweeper, type OfflineSweeper } from "./sweeper.ts";
+import { createCommandSweeper, createOfflineSweeper, type CommandSweeper, type OfflineSweeper } from "./sweeper.ts";
 
 export interface HelmetServerOptions {
   db: Db;
@@ -40,12 +42,18 @@ export interface HelmetServerOptions {
   accessTokenTtlSeconds?: number;
   /** 刷新令牌有效期，默认 30 天 */
   refreshTokenTtlSeconds?: number;
-  /** 设备令牌：设置后 /api/devices/register 与心跳必须携带 X-Device-Token；未设置时默认读环境变量 */
-  deviceToken?: string;
-  /** 建议心跳间隔，默认 5 秒，随注册/心跳响应下发给设备 */
+  /** 建议心跳间隔，默认 1 秒，随注册/心跳响应下发给设备 */
   heartbeatIntervalMs?: number;
   /** 超过该时长未心跳判离线，默认 15 秒 */
   offlineTimeoutMs?: number;
+  /** 设备离线多久后结束进行中会话，默认 0（掉线即收口） */
+  sessionOfflineGraceMs?: number;
+  /** 指令超时判定轮询间隔，默认 1 秒 */
+  commandSweepIntervalMs?: number;
+  /** 单设备每秒帧结果硬上限，默认 40；超出静默丢弃 */
+  frameRateLimit?: number;
+  /** 设备长连接单条消息字节上限，默认 1 MiB；超出以 1009 断开 */
+  maxMessageBytes?: number;
   /** 预览协商网关；未提供时按 HELMET_HUB_MEDIA_GATEWAY_URL 选择实现 */
   mediaGateway?: MediaGateway;
   /** 预览会话有效期，默认 120 秒 */
@@ -59,6 +67,8 @@ export interface HelmetServer {
   signal: SignalChannel;
   /** 心跳超时判定任务：listen 时启动，close 时停止；run() 可手动触发一次 */
   sweeper: OfflineSweeper;
+  /** 指令超时判定任务：listen 时启动，close 时停止；run() 可手动触发一次 */
+  commandSweeper: CommandSweeper;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   close(): Promise<void>;
 }
@@ -73,6 +83,12 @@ function sendJson(
     res.end();
     return;
   }
+  // 附件原文等二进制响应：headers 里必须带 content-type
+  if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
+    res.writeHead(status, headers);
+    res.end(body);
+    return;
+  }
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     ...headers,
@@ -85,10 +101,6 @@ function tokenMatches(provided: string | undefined, expected: string): boolean {
   const left = Buffer.from(provided);
   const right = Buffer.from(expected);
   return left.length === right.length && timingSafeEqual(left, right);
-}
-
-function normalizeToken(value: string | undefined): string | undefined {
-  return value === undefined || value.length === 0 ? undefined : value;
 }
 
 function authorized(req: IncomingMessage, token: string): boolean {
@@ -132,7 +144,12 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
   const server = createServer((req, res) => {
     void handleRequest(req, res);
   });
-  const hub = new Hub({ token: options.token });
+  const hub = new Hub({
+    token: options.token,
+    // JWT 放在订阅消息中，不放 URL；每次转发重新校验，过期后停止推送。
+    authorizeFrames: (token) => options.requireAuth !== true ||
+      (token !== null && authService.authenticate(`Bearer ${token}`) !== null),
+  });
   const mediaGateway = options.mediaGateway ?? gatewayFromEnv();
   const signal = new SignalChannel({
     authService,
@@ -141,7 +158,28 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     requireAuth: options.requireAuth,
     logger: options.logger,
   });
-  // 两个 WebSocket 端点共用同一个 HTTP server：按路径统一分发 upgrade
+  const previewTtlMs = options.previewTtlMs ?? 120_000;
+  const sweeper = createOfflineSweeper(repos, hub, {
+    heartbeatIntervalMs: options.heartbeatIntervalMs,
+    offlineTimeoutMs: options.offlineTimeoutMs,
+    sessionOfflineGraceMs: options.sessionOfflineGraceMs,
+    logger: options.logger,
+  });
+  const commandSweeper = createCommandSweeper(repos, hub, {
+    intervalMs: options.commandSweepIntervalMs,
+    logger: options.logger,
+  });
+  const deviceGateway = createDeviceGateway({
+    repos,
+    hub,
+    heartbeatIntervalMs: sweeper.heartbeatIntervalMs,
+    offlineTimeoutMs: sweeper.offlineTimeoutMs,
+    frameRateLimit: options.frameRateLimit,
+    maxMessageBytes: options.maxMessageBytes,
+    logger: options.logger,
+  });
+
+  // 浏览器 /ws、预览信令 /ws/signal 与设备 /device 共用 8080，按路径分流 upgrade
   server.on("upgrade", (req, socket, head) => {
     const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
     if (pathname === hub.path) {
@@ -152,29 +190,21 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
       signal.handleUpgrade(req, socket, head);
       return;
     }
-    socket.destroy();
-  });
-  const previewTtlMs = options.previewTtlMs ?? 120_000;
-  const deviceToken = normalizeToken(options.deviceToken ?? process.env.HELMET_HUB_DEVICE_TOKEN);
-  const sweeper = createOfflineSweeper(repos, hub, {
-    heartbeatIntervalMs: options.heartbeatIntervalMs,
-    offlineTimeoutMs: options.offlineTimeoutMs,
-    logger: options.logger,
-  });
-  let warnedDeviceToken = false;
-
-  /** 设备不是自然人账号：注册与心跳只校验设备令牌，不进入角色矩阵 */
-  function authorizeDevice(req: IncomingMessage): void {
-    if (deviceToken === undefined) {
-      if (options.requireAuth === true && !warnedDeviceToken) {
-        warnedDeviceToken = true;
-        options.logger?.("未配置 HELMET_HUB_DEVICE_TOKEN：设备注册与心跳接口当前不鉴权");
-      }
+    if (pathname === "/device") {
+      deviceGateway.handleUpgrade(req, socket, head);
       return;
     }
-    if (!tokenMatches(readHeader(req.headers, "x-device-token"), deviceToken)) {
-      throw new HttpError("UNAUTHORIZED", "设备令牌无效或缺失");
-    }
+    socket.destroy();
+  });
+
+  /** 设备不是自然人账号：用设备码鉴权（每台一个，管理员登记），不进入角色矩阵 */
+  function authorizeDevice(req: IncomingMessage): DeviceCodeContext {
+    const raw = readHeader(req.headers, "x-device-code");
+    const code = raw === undefined ? "" : raw.trim().toUpperCase();
+    if (code.length === 0) throw new HttpError("UNAUTHORIZED", "缺少设备码");
+    const record = repos.devices.findDeviceCode(code);
+    if (record === null) throw new HttpError("UNAUTHORIZED", "设备码未登记");
+    return { code: record.code, deviceId: record.device_id };
   }
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -182,10 +212,10 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
     res.setHeader("access-control-allow-origin", corsOrigin);
-    res.setHeader("access-control-allow-methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
     res.setHeader(
       "access-control-allow-headers",
-      "Content-Type, Authorization, Idempotency-Key, X-Request-Id, X-Actor-Id, X-Device-Token",
+      "Content-Type, Authorization, Idempotency-Key, X-Request-Id, X-Actor-Id, X-Device-Code",
     );
     res.setHeader("access-control-expose-headers", "X-Request-Id");
     res.setHeader("access-control-max-age", "600");
@@ -207,6 +237,12 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         return;
       }
 
+      if (url.pathname === "/device" || url.pathname === "/device/") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(DEVICE_SIM_HTML);
+        return;
+      }
+
       if (url.pathname === "/healthz") {
         sendJson(res, 200, { data: { status: "ok", now: nowIso() }, request_id: requestId });
         return;
@@ -221,7 +257,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         actor = SYSTEM_ACTOR;
       }
 
-      // 旧共享令牌开启时仍要求携带令牌；设备侧接口改用设备令牌，不要求人账号
+      // 旧共享令牌开启时仍要求携带令牌；设备侧接口改用设备码，不要求人账号
       if (!deviceRoute && options.token !== undefined && actor === null) {
         req.resume();
         throw new HttpError("UNAUTHORIZED");
@@ -233,8 +269,9 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         throw new HttpError("NOT_FOUND", `接口不存在：${req.method ?? "GET"} ${url.pathname}`);
       }
 
+      let device: DeviceCodeContext | undefined;
       if (deviceRoute) {
-        authorizeDevice(req);
+        device = authorizeDevice(req);
       } else if (options.requireAuth === true) {
         enforcePolicy(policy, actor);
       }
@@ -250,6 +287,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         uploadDir: options.uploadDir,
         auth: actor,
         authService,
+        device,
         devicePolicy: {
           heartbeatIntervalMs: sweeper.heartbeatIntervalMs,
           offlineTimeoutMs: sweeper.offlineTimeoutMs,
@@ -258,7 +296,15 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         previewTtlMs,
       };
       const result: RouteResult = await match.handler(ctx);
-      sendJson(res, result.status, { data: result.data, request_id: requestId }, result.headers);
+      // 附件原文直接回二进制，其余统一 { data, request_id } 包装
+      const isBinary =
+        Buffer.isBuffer(result.data) || result.data instanceof Uint8Array;
+      sendJson(
+        res,
+        result.status,
+        isBinary ? result.data : { data: result.data, request_id: requestId },
+        result.headers,
+      );
     } catch (error) {
       const payload = toErrorPayload(error);
       if (
@@ -296,6 +342,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     hub,
     signal,
     sweeper,
+    commandSweeper,
     listen(port = 8080, host = "0.0.0.0") {
       return new Promise<AddressInfo>((resolve, reject) => {
         const onError = (error: Error) => {
@@ -305,6 +352,15 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         const onListening = () => {
           server.off("error", onError);
           sweeper.start();
+          commandSweeper.start();
+          // 启动即校正一次：重启前遗留的离线会话与开放性任务不必等下一个周期
+          try {
+            sweeper.run();
+          } catch (error) {
+            options.logger?.(
+              `启动校正失败：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           resolve(server.address() as AddressInfo);
         };
         server.once("error", onError);
@@ -314,6 +370,8 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     },
     async close() {
       sweeper.stop();
+      commandSweeper.stop();
+      deviceGateway.close();
       hub.close();
       signal.close();
       await new Promise<void>((resolve, reject) => {

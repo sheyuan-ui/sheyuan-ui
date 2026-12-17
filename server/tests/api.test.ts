@@ -20,6 +20,13 @@ let baseUrl: string;
 let wsUrl: string;
 let uploadDir: string;
 
+/** 演示设备的设备码：设备接口按码鉴权，测试直接绑定到种子设备 */
+const DEMO_DEVICE_CODE = "SY-DEMO-0D7BED";
+
+function deviceHeaders(code = DEMO_DEVICE_CODE): Record<string, string> {
+  return { "x-device-code": code };
+}
+
 function jsonHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return { "content-type": "application/json", ...extra };
 }
@@ -116,9 +123,16 @@ before(async () => {
   db = openDatabase({ file: ":memory:" });
   migrate(db, migrationsDir);
   seedDemo(createRepositories(db));
+  createRepositories(db).devices.registerDeviceCode(DEMO_DEVICE_CODE, DEMO_IDS.device);
 
   uploadDir = await mkdtemp(join(tmpdir(), "helmet-hub-uploads-"));
-  app = createHelmetServer({ db, uploadDir, logger: () => {} });
+  app = createHelmetServer({
+    db,
+    uploadDir,
+    logger: () => {},
+    // 定时器不自动触发，测试手动调用 commandSweeper.run()
+    commandSweepIntervalMs: 60_000,
+  });
   const address = await app.listen(0, "127.0.0.1");
   baseUrl = `http://127.0.0.1:${address.port}`;
   wsUrl = `ws://127.0.0.1:${address.port}/ws`;
@@ -166,28 +180,133 @@ describe("响应外壳与请求 ID", () => {
 });
 
 describe("设备与配对", () => {
-  test("签发配对码后配对一次成功，再次使用返回 409", async () => {
-    const issued = await postJson(
-      "/api/devices/pair-code",
-      { device_id: "edge-api-pair", code: "4321" },
-      "pair-code-1",
+  test("设备码未登记注册被拒，登记后带码注册自动配对", async () => {
+    const payload = {
+      device_id: "edge-api-pair",
+      model: "SY-Helmet Edge",
+      firmware_version: "v1.4.2",
+    };
+
+    const missing = await postJson("/api/devices/register", payload);
+    assert.equal(missing.status, 401);
+    assert.equal(missing.body.code, "UNAUTHORIZED");
+
+    const unknown = await postJson(
+      "/api/devices/register",
+      payload,
+      undefined,
+      deviceHeaders("SY-HAP-NOTFOUND"),
     );
-    assert.equal(issued.status, 201);
-    const pairCode = issued.body.data as { code: string; expires_at: string };
-    assert.equal(pairCode.code, "4321");
-    assert.ok(pairCode.expires_at > (issued.body.data as { issued_at: string }).issued_at);
+    assert.equal(unknown.status, 401);
+    assert.equal(unknown.body.code, "UNAUTHORIZED");
 
-    const paired = await postJson("/api/devices/pair", { code: "4321" }, "pair-1");
-    assert.equal(paired.status, 200);
-    assert.deepEqual(paired.body.data, { device_id: "edge-api-pair", pair_status: "paired" });
+    // 管理员先登记设备码（未绑定），设备带码注册时自动绑定并配对
+    const created = await postJson(
+      "/api/device-codes",
+      { code: "SY-HAP-0D7BED" },
+      "device-code-1",
+    );
+    assert.equal(created.status, 201);
+    assert.equal((created.body.data as { device_id: string | null }).device_id, null);
 
-    const again = await postJson("/api/devices/pair", { code: "4321" }, "pair-2");
-    assert.equal(again.status, 409);
-    assert.equal(again.body.code, "CONFLICT");
+    const registered = await postJson(
+      "/api/devices/register",
+      payload,
+      undefined,
+      deviceHeaders("SY-HAP-0D7BED"),
+    );
+    assert.equal(registered.status, 201);
+    assert.equal((registered.body.data as { pair_status: string }).pair_status, "paired");
 
     const detail = await call("/api/devices/edge-api-pair");
-    assert.equal(detail.status, 200);
-    assert.equal((detail.body.data as { pair_status: string }).pair_status, "paired");
+    const summary = detail.body.data as { pair_status: string; device_code?: string };
+    assert.equal(summary.pair_status, "paired");
+    // 设备列表/详情不再暴露设备码（钥匙只归管理员）
+    assert.equal(summary.device_code, undefined);
+
+    const codes = await call("/api/device-codes");
+    const record = (codes.body.data as Array<{ code: string; device_id: string | null }>).find(
+      (item) => item.code === "SY-HAP-0D7BED",
+    );
+    assert.equal(record?.device_id, "edge-api-pair");
+
+    // 配对端点保留为人工修复：重复配对幂等，未知码 404
+    const rePaired = await postJson(
+      "/api/devices/pair",
+      { device_code: "SY-HAP-0D7BED" },
+      "pair-1",
+    );
+    assert.equal(rePaired.status, 200);
+    assert.deepEqual(rePaired.body.data, {
+      device_id: "edge-api-pair",
+      pair_status: "paired",
+      device_code: "SY-HAP-0D7BED",
+    });
+
+    const ghost = await postJson(
+      "/api/devices/pair",
+      { device_code: "SY-HAP-GHOST" },
+      "pair-0",
+    );
+    assert.equal(ghost.status, 404);
+    assert.equal(ghost.body.code, "NOT_FOUND");
+  });
+
+  test("设备码已绑定其他设备时注册被拒 403", async () => {
+    await postJson("/api/device-codes", { code: "SY-OWN-0D7BED" }, "device-code-own");
+    const owner = await postJson(
+      "/api/devices/register",
+      { device_id: "edge-api-owner", model: "SY-Helmet Edge", firmware_version: "v1.4.2" },
+      undefined,
+      deviceHeaders("SY-OWN-0D7BED"),
+    );
+    assert.equal(owner.status, 201);
+
+    const thief = await postJson(
+      "/api/devices/register",
+      { device_id: "edge-api-thief", model: "SY-Helmet Edge", firmware_version: "v1.4.2" },
+      undefined,
+      deviceHeaders("SY-OWN-0D7BED"),
+    );
+    assert.equal(thief.status, 403);
+    assert.equal(thief.body.code, "FORBIDDEN");
+  });
+
+  test("移除设备码同时断开绑定设备，码立即失效，重复移除返回 404", async () => {
+    await postJson("/api/device-codes", { code: "SY-HRM-0D7BED" }, "device-code-rm-1");
+    const registered = await postJson(
+      "/api/devices/register",
+      { device_id: "edge-api-remove", model: "SY-Helmet Edge", firmware_version: "v1.4.2" },
+      undefined,
+      deviceHeaders("SY-HRM-0D7BED"),
+    );
+    assert.equal(registered.status, 201);
+
+    const removed = await call("/api/device-codes/SY-HRM-0D7BED", {
+      method: "DELETE",
+      headers: { "idempotency-key": "device-code-rm-del-1" },
+    });
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.body.data, { code: "SY-HRM-0D7BED", device_id: "edge-api-remove" });
+
+    const detail = await call("/api/devices/edge-api-remove");
+    const summary = detail.body.data as { pair_status: string };
+    assert.equal(summary.pair_status, "unpaired");
+
+    // 码已吊销：设备再带该码注册即 401
+    const afterRemoval = await postJson(
+      "/api/devices/register",
+      { device_id: "edge-api-remove", model: "SY-Helmet Edge", firmware_version: "v1.4.2" },
+      undefined,
+      deviceHeaders("SY-HRM-0D7BED"),
+    );
+    assert.equal(afterRemoval.status, 401);
+
+    const again = await call("/api/device-codes/SY-HRM-0D7BED", {
+      method: "DELETE",
+      headers: { "idempotency-key": "device-code-rm-del-2" },
+    });
+    assert.equal(again.status, 404);
   });
 
   test("不存在的设备返回 404", async () => {
@@ -218,6 +337,21 @@ describe("任务与附件", () => {
   });
 
   test("追加附件后可读回，重复追加保持幂等", async () => {
+    const createdAt = await postJson(
+      "/api/uploads",
+      {
+        file_id: "file-attach-api-1",
+        owner_id: "tester",
+        kind: "job_meta",
+        file_name: "作业单.txt",
+        mime_type: "text/plain",
+        size_bytes: 0,
+        sha256: createHash("sha256").digest("hex"),
+      },
+      "upload-attach-1",
+    );
+    assert.equal(createdAt.status, 201);
+
     const added = await postJson(
       "/api/jobs/job-api-001/attachments",
       { file_id: "file-attach-api-1" },
@@ -237,6 +371,19 @@ describe("任务与附件", () => {
     assert.deepEqual((again.body.data as { attachment_ids: string[] }).attachment_ids, [
       "file-attach-api-1",
     ]);
+
+    const attachments = await call("/api/jobs/job-api-001/attachments");
+    assert.equal(attachments.status, 200);
+    const files = attachments.body.data as { file_id: string; file_name: string }[];
+    assert.equal(files[0]?.file_id, "file-attach-api-1");
+    assert.equal(files[0]?.file_name, "作业单.txt");
+
+    const missingUpload = await postJson(
+      "/api/jobs/job-api-001/attachments",
+      { file_id: "file-not-uploaded" },
+      "job-attach-missing",
+    );
+    assert.equal(missingUpload.status, 404);
 
     const fetched = await call("/api/jobs/job-api-001");
     assert.equal(fetched.status, 200);
@@ -270,6 +417,30 @@ describe("会话与事件复核", () => {
 
     const missing = await call("/api/sessions/sess-missing/events");
     assert.equal(missing.status, 404);
+
+    const pending = await call(
+      `/api/events?device_id=${DEMO_IDS.device}&review=pending&page_size=10`,
+    );
+    assert.equal(pending.status, 200);
+    const page = pending.body.data as {
+      items: { event_id: string }[];
+      page_size: number;
+      total: number;
+    };
+    assert.equal(page.page_size, 10);
+    assert.ok(page.total >= 1);
+    assert.ok(page.items.some((item) => item.event_id === DEMO_IDS.event));
+
+    const bySession = await call(`/api/events?session_id=${DEMO_IDS.session}`);
+    assert.equal(bySession.status, 200);
+    assert.ok(
+      (bySession.body.data as { items: { event_id: string }[] }).items.some(
+        (item) => item.event_id === DEMO_IDS.event,
+      ),
+    );
+
+    const badReview = await call("/api/events?review=bogus");
+    assert.equal(badReview.status, 400);
   });
 
   test("复核写入结论与留痕，原始 AI 字段不变", async () => {
@@ -385,13 +556,14 @@ describe("评估报告", () => {
 });
 
 describe("指令与乐观锁", () => {
-  test("版本一致创建指令，版本不一致返回 409", async () => {
+  test("任务版本一致创建指令，任务版本不一致返回 409", async () => {
     const created = await postJson(
       "/api/commands",
       {
         device_id: DEMO_IDS.device,
         session_id: DEMO_IDS.session,
         expected_state_version: 42,
+        expected_task_state_version: 7,
         action: "pause_job",
       },
       "command-create-1",
@@ -408,16 +580,29 @@ describe("指令与乐观锁", () => {
 
     const stale = await postJson(
       "/api/commands",
-      { device_id: DEMO_IDS.device, expected_state_version: 41, action: "resume_job" },
+      {
+        device_id: DEMO_IDS.device,
+        expected_state_version: 42,
+        expected_task_state_version: 6,
+        action: "resume_job",
+      },
       "command-create-2",
     );
     assert.equal(stale.status, 409);
     assert.equal(stale.body.code, "CONFLICT");
-    assert.equal((stale.body.details as Record<string, string>).current_state_version, "42");
+    assert.equal(
+      (stale.body.details as Record<string, string>).current_task_state_version,
+      "7",
+    );
 
     const fetched = await call(`/api/commands/${command.command_id}`);
     assert.equal(fetched.status, 200);
     assert.equal((fetched.body.data as { command_id: string }).command_id, command.command_id);
+
+    const listed = await call(`/api/commands?device_id=${DEMO_IDS.device}&limit=10`);
+    assert.equal(listed.status, 200);
+    const commands = listed.body.data as { command_id: string }[];
+    assert.ok(commands.some((item) => item.command_id === command.command_id));
 
     const unknown = await postJson(
       "/api/commands",
@@ -425,6 +610,30 @@ describe("指令与乐观锁", () => {
       "command-create-3",
     );
     assert.equal(unknown.status, 404);
+  });
+
+  test("超过 expires_at 的指令由 sweeper 改判 timeout 并推送", async () => {
+    const repos = createRepositories(db);
+    const now = Date.now();
+    repos.commands.create({
+      command_id: "cmd-expire-api-1",
+      device_id: DEMO_IDS.device,
+      session_id: null,
+      job_id: null,
+      expected_state_version: 0,
+      expected_task_state_version: null,
+      action: "reboot",
+      issued_at: new Date(now - 3_000).toISOString(),
+      expires_at: new Date(now - 1_000).toISOString(),
+      result: { state: "accepted", code: null, message: null, finished_at: null },
+    });
+
+    const expired = app.commandSweeper.run();
+    assert.ok(expired.some((command) => command.command_id === "cmd-expire-api-1"));
+
+    const stored = repos.commands.get("cmd-expire-api-1");
+    assert.equal(stored?.result.state, "timeout");
+    assert.notEqual(stored?.result.finished_at, null);
   });
 });
 
@@ -439,6 +648,8 @@ describe("上传分块、校验与推送", () => {
         file_id: "file-api-001",
         owner_id: DEMO_IDS.device,
         kind: "event_clip",
+        file_name: "hello.txt",
+        mime_type: "text/plain",
         size_bytes: content.length,
         sha256,
         chunk_size: 5,
@@ -448,9 +659,13 @@ describe("上传分块、校验与推送", () => {
     assert.equal(created.status, 201);
     const upload = created.body.data as {
       status: string;
+      file_name: string;
+      mime_type: string;
       progress: { total_chunks: number; uploaded_chunks: number; chunk_size: number };
     };
     assert.equal(upload.status, "pending");
+    assert.equal(upload.file_name, "hello.txt");
+    assert.equal(upload.mime_type, "text/plain");
     assert.equal(upload.progress.total_chunks, 3);
     assert.equal(upload.progress.chunk_size, 5);
 
@@ -499,6 +714,9 @@ describe("上传分块、校验与推送", () => {
     });
     assert.equal(replay.status, 200);
 
+    const beforeVerify = await fetch(`${baseUrl}/api/uploads/file-api-001/content`);
+    assert.equal(beforeVerify.status, 409);
+
     const completed = await fetch(`${baseUrl}/api/uploads/file-api-001/complete`, {
       method: "POST",
       headers: { "idempotency-key": "upload-complete-1" },
@@ -509,6 +727,12 @@ describe("上传分块、校验与推送", () => {
 
     const fetched = await call("/api/uploads/file-api-001");
     assert.equal((fetched.body.data as { status: string }).status, "verified");
+
+    const contentRes = await fetch(`${baseUrl}/api/uploads/file-api-001/content`);
+    assert.equal(contentRes.status, 200);
+    assert.ok(contentRes.headers.get("content-type")?.startsWith("text/plain"));
+    assert.match(contentRes.headers.get("content-disposition") ?? "", /hello\.txt/);
+    assert.equal(await contentRes.text(), "hello helmet");
 
     socket.close();
   });

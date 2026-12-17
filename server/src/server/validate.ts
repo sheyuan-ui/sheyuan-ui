@@ -1,6 +1,24 @@
 import { toIso } from "../db/time.ts";
 import { HttpError } from "./http-errors.ts";
 
+/**
+ * 设备侧《设备接口必要定义》的无值哨兵：不论声明类型都不是业务值，
+ * 服务端一律按未提供处理，避免把 -10000 当成真实读数落库。
+ */
+export const DEVICE_NO_VALUE = -10000;
+
+/**
+ * 型号、固件版本这类档案字段：缺省、空串与无值哨兵都按未提供处理，
+ * 返回 null 交由调用方回落注册档案，避免一条空串让整条上报被拒。
+ */
+export function strIfProvided(source: Record<string, unknown>, field: string): string | null {
+  const value = source[field];
+  if (value === undefined || value === null || value === "" || value === DEVICE_NO_VALUE) {
+    return null;
+  }
+  return str(source, field);
+}
+
 export function asObject(value: unknown, field = "body"): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new HttpError("INVALID_ARGUMENT", `${field} 必须为对象`);
