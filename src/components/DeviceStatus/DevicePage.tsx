@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { styled } from "@mui/material/styles";
 import { HUD } from "../../theme/theme";
 import { useNotification } from "../../contexts/NotificationContext";
@@ -16,6 +16,10 @@ import { fetchJob } from "../../api/jobs";
 import { useRequest } from "../../api/useRequest";
 import { useLiveStream } from "../../player/useLiveStream";
 import type { PlayerPhase } from "../../player/whep";
+import { useAlgorithmFrames } from "../../algo/useAlgorithmFrames";
+import { paintDetections, paintHands } from "../../detect/overlay";
+import { algoWsUrl } from "../../config/runtime";
+import { paintCrop } from "../VideoPanel/HandView";
 import type {
   DeviceStateReason,
   DeviceStatus,
@@ -462,7 +466,8 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
       ...(ssid === "--" ? [] : [{ label: "Wi-Fi 名称", value: ssid }]),
       { label: "Wi-Fi 信号", value: wifiText(device.rssi) },
       { label: "互联网可达", value: h.inet, tone: badValue(h.inet, "不可达", "gold") },
-      ...(provision === "--" ? [] : [{ label: "配网状态", value: provision }]),
+      // 设备必报字段：没有值也保留这一行，显示 -- 便于看出是设备未上报
+      { label: "配网状态", value: provision },
     ],
   });
 
@@ -545,41 +550,25 @@ const signalGroupsFor = (device: ManagedDevice): SignalGroup[] => {
   );
   groups.push({ key: "storage", label: "存储", items: storageItems });
 
-  const sendOk = boolText(device.lampSendOk, "成功", "失败");
-  const lampItems = presentOnly([
-    { label: "下发是否成功", value: sendOk, tone: badValue(sendOk, "失败", "danger") },
-    { label: "最近灯效码", value: textValue(device.lampLastCode) },
-    { label: "当前灯效", value: textValue(device.lampEffect) },
-    { label: "亮灭", value: boolText(device.lampLit, "亮", "灭") },
-    { label: "灯色", value: textValue(device.lampColor) },
-    { label: "下发序号", value: numText(device.lampSeq) },
-  ]);
-  if (lampItems.length > 0) {
-    groups.push({ key: "lamp", label: "状态灯", items: lampItems });
-  }
-
+  // 设备心跳里没有状态灯字段（无 lamp_*），这里不再展示该分组
   const screenOk = boolText(device.screenHeartbeatOk, "正常", "异常");
   const missed = device.screenHbMissed ?? null;
-  const screenItems = presentOnly([
+  const screenItems: SignalItem[] = [
     { label: "心跳应答", value: screenOk, tone: badValue(screenOk, "异常", "danger") },
     { label: "距上次应答", value: numText(device.screenLastAckAgeMs, " ms") },
     { label: "连续未应答次数", value: numText(missed), tone: missed !== null && missed > 0 ? "gold" : undefined },
-  ]);
-  if (screenItems.length > 0) {
-    groups.push({ key: "screen", label: "小屏", items: screenItems });
-  }
+  ];
+  groups.push({ key: "screen", label: "小屏", items: screenItems });
 
   const audioPath = boolText(device.audioPathOk, "可用", "不可用");
   const audioPlay = boolText(device.audioLastPlayOk, "成功", "失败");
-  const audioItems = presentOnly([
+  const audioItems: SignalItem[] = [
     { label: "播报通路", value: audioPath, tone: badValue(audioPath, "不可用", "gold") },
     { label: "最近播报", value: audioPlay, tone: badValue(audioPlay, "失败", "danger") },
     { label: "播报结果码", value: textValue(device.audioLastPlayCode) },
     { label: "耳机插入", value: boolText(device.audioHpPlugged, "已插入", "未插入") },
-  ]);
-  if (audioItems.length > 0) {
-    groups.push({ key: "audio", label: "音频", items: audioItems });
-  }
+  ];
+  groups.push({ key: "audio", label: "音频", items: audioItems });
 
   return groups;
 };
@@ -1377,6 +1366,68 @@ const LiveVideo = styled("video")({
   backgroundColor: "#04090f",
 });
 
+/** 预览画布：按所选通道裁剪源视频；源视频本身隐藏，只用于解码 */
+const PreviewCanvasEl = styled("canvas")({
+  position: "absolute",
+  inset: 0,
+  display: "block",
+  width: "100%",
+  height: "100%",
+  backgroundColor: "#04090f",
+});
+
+/** 算法结果超过这个时间就不再叠加（与首页手部图口径一致） */
+const ALGO_FRESH_MS = 3000;
+
+/**
+ * 单路预览画布。
+ * 源画面是左右目拼接流：左目取左半、右目取右半、手部图取左半并叠加算法结果。
+ */
+function PreviewCanvas({
+  videoRef,
+  channel,
+}: {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  channel: Channel;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const algo = useAlgorithmFrames(algoWsUrl(), channel === "effect");
+  const latestRef = algo.latestRef;
+
+  useEffect(() => {
+    let raf = 0;
+    let lastTime = -1;
+    const loop = () => {
+      const canvas = canvasRef.current;
+      const src = videoRef.current;
+      if (canvas !== null && src !== null && src.videoWidth > 0) {
+        // 只在解码出新帧时重绘，避免空转
+        if (src.currentTime !== lastTime) {
+          lastTime = src.currentTime;
+          const half = src.videoWidth / 2;
+          // 左目是拼接流第二半（算法也在这半推理），右目是第一半；手部图跟随左目
+          paintCrop(canvas, src, channel === "right" ? 0 : half, 0, half, src.videoHeight);
+
+          if (channel === "effect") {
+            const frame = latestRef.current;
+            if (frame !== null && Date.now() - frame.receivedAt <= ALGO_FRESH_MS) {
+              const sw = frame.imageWidth ?? half;
+              const sh = frame.imageHeight ?? src.videoHeight;
+              if (frame.boxes.length > 0) paintDetections(canvas, frame.boxes, sw, sh);
+              if (frame.hands.length > 0) paintHands(canvas, frame.hands, sw, sh);
+            }
+          }
+        }
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [channel, videoRef, latestRef]);
+
+  return <PreviewCanvasEl ref={canvasRef} />;
+}
+
 const VideoOverlay = styled("div")({
   position: "absolute",
   inset: 0,
@@ -1902,8 +1953,7 @@ export default function DevicePage() {
             <Panel $area="video">
               <VideoBar>
                 <span className="title">单路预览</span>
-                {USE_MOCK && (
-                  <ChannelSwitch>
+                <ChannelSwitch>
                     <button
                       type="button"
                       className={channel === "left" ? "is-active" : undefined}
@@ -1929,7 +1979,6 @@ export default function DevicePage() {
                       手部图
                     </button>
                   </ChannelSwitch>
-                )}
               </VideoBar>
               <VideoStage>
                 {USE_MOCK ? (
@@ -1971,8 +2020,12 @@ export default function DevicePage() {
                       playsInline
                       autoPlay
                       aria-label={`${selected.id} 实时画面`}
+                      style={{ opacity: 0 }}
                     />
-                    {stream.phase === "live" && <ChannelTag>实时画面</ChannelTag>}
+                    <PreviewCanvas videoRef={videoRef} channel={channel} />
+                    {stream.phase === "live" && (
+                      <ChannelTag>{CHANNEL_LABEL[channel]} · 实时画面</ChannelTag>
+                    )}
                     {(stream.phase === "idle" || stream.phase === "connecting") && (
                       <NoPreview>
                         <b>正在建立预览</b>

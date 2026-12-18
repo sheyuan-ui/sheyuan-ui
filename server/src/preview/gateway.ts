@@ -82,12 +82,15 @@ export class HttpWhepGateway implements MediaGateway {
       this.templateUrl !== null
         ? this.templateUrl.replace("{device}", device)
         : `${this.baseUrl}/${device}${this.pathSuffix}`;
+    // 浏览器生成的 SDP 末行常常没有换行，MediaMTX 解析到结尾会报 “failed to unmarshal SDP: EOF”，
+    // 这里统一补齐 CRLF 再转发。
+    const offerSdp = input.offer_sdp.endsWith("\n") ? input.offer_sdp : `${input.offer_sdp}\r\n`;
     let response: Response;
     try {
       response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/sdp", accept: "application/sdp, application/json" },
-        body: input.offer_sdp,
+        body: offerSdp,
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {
@@ -109,12 +112,15 @@ export class HttpWhepGateway implements MediaGateway {
       });
     }
 
-    const answerSdp = await this.readAnswer(response);
-    if (!answerSdp.includes("m=")) {
+    const rawAnswer = await this.readAnswer(response);
+    if (!rawAnswer.includes("m=")) {
       throw new HttpError("DEVICE_UNREACHABLE", "转封装服务返回的 answer 不合法", {
         reason: "negotiation_invalid",
       });
     }
+    // readAnswer 会 trim 掉结尾换行，而浏览器的 SDP 解析器要求最后一行也有行尾，
+    // 否则会报 “a=end-of-candidates Invalid SDP line”。
+    const answerSdp = rawAnswer.endsWith("\n") ? rawAnswer : `${rawAnswer}\r\n`;
     return { answer_sdp: answerSdp, ice_servers: this.iceServers };
   }
 

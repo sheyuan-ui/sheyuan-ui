@@ -33,7 +33,14 @@ const readStr = (value: unknown): string | undefined => {
 /** 页面启动前调用一次；没有配置文件或解析失败就静默退回构建时变量 */
 export async function loadRuntimeConfig(): Promise<void> {
   try {
-    const res = await fetch("/helmet-config.json", { cache: "no-store" });
+    // 加超时：静态服务抖动时不能让首屏一直空着
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 1200);
+    const res = await fetch("/helmet-config.json", {
+      cache: "no-store",
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
     if (!res.ok) return;
     const raw = (await res.json()) as Record<string, unknown>;
     config = {
@@ -58,11 +65,18 @@ export function whepUrlTemplate(): string {
   return (import.meta.env.VITE_WHEP_URL ?? "").trim();
 }
 
-/** 算法结果 WS 地址：运行时 algoWsUrl > 构建变量 > 平板本地管理服务 */
+/** 算法结果 WS 地址：运行时 algoWsUrl > 构建变量 > 平板本地管理服务
+ *
+ * 默认订阅 algorithm.result（板子推来的原始融合结果），Hub 初始订阅就包含，
+ * 不需要 subscribe_frames。
+ */
 export function algoWsUrl(): string {
-  return (
-    config.algoWsUrl ??
-    ((import.meta.env.VITE_ALGO_WS_URL ?? "").trim() ||
-      "ws://127.0.0.1:8080/ws?topics=algorithm.result")
-  );
+  const direct = config.algoWsUrl;
+  if (direct !== undefined) {
+    return direct;
+  }
+  const vite = (import.meta.env.VITE_ALGO_WS_URL ?? "").trim();
+  if (vite) return vite;
+  // 平板管理服务统一跑 8081，直接订阅 algorithm.result
+  return "ws://127.0.0.1:8081/ws?topics=algorithm.result";
 }

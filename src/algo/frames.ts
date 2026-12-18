@@ -17,7 +17,24 @@ export interface AlgoFrame {
   imageHeight: number | null;
   /** 源图像素坐标 */
   boxes: Detection[];
+  /** 手部骨架（源图像素坐标，21 点手部拓扑） */
+  hands: HandSkeleton[];
   receivedAt: number;
+}
+
+/** 手部关键点（源图像素坐标） */
+export interface HandPoint {
+  x: number;
+  y: number;
+}
+
+/** 一只手的骨架 */
+export interface HandSkeleton {
+  points: HandPoint[];
+  /** 手部外接框（源图像素坐标） */
+  bbox: { x1: number; y1: number; x2: number; y2: number } | null;
+  score: number | null;
+  handedness: string | null;
 }
 
 function isObject(value: unknown): value is Json {
@@ -66,7 +83,12 @@ function boxFromArray(value: unknown): Box | null {
 }
 
 function readBox(item: Json): Box | null {
-  const fromArray = boxFromArray(item.bbox) ?? boxFromArray(item.box) ?? boxFromArray(item.rect);
+  // 板端 yolo_decode 输出的就是 bbox_xyxy（归一化）
+  const fromArray =
+    boxFromArray(item.bbox_xyxy) ??
+    boxFromArray(item.bbox) ??
+    boxFromArray(item.box) ??
+    boxFromArray(item.rect);
   if (fromArray !== null) return fromArray;
 
   const x1 = pickNumber(item, ["x1", "left"]);
@@ -134,6 +156,86 @@ function detectionsOf(raw: Json): unknown[] {
   return [];
 }
 
+/** 手部结果数组：兼容 models[hand] / hand_result.hands / 顶层 hands */
+function handsOf(raw: Json): unknown[] {
+  if (Array.isArray(raw.models)) {
+    for (const model of raw.models) {
+      if (!isObject(model) || model.model_id !== "hand") continue;
+      const result = model.result;
+      if (isObject(result) && Array.isArray(result.hands)) return result.hands;
+    }
+  }
+  const hand = raw.hand_result;
+  if (isObject(hand) && Array.isArray(hand.hands)) return hand.hands;
+  if (Array.isArray(raw.hands)) return raw.hands;
+  return [];
+}
+
+function pointOf(value: unknown): HandPoint | null {
+  if (Array.isArray(value)) {
+    const x = asNumber(value[0]);
+    const y = asNumber(value[1]);
+    return x === null || y === null ? null : { x, y };
+  }
+  if (isObject(value)) {
+    const x = pickNumber(value, ["x", "cx"]);
+    const y = pickNumber(value, ["y", "cy"]);
+    return x === null || y === null ? null : { x, y };
+  }
+  return null;
+}
+
+function toHand(
+  item: Json,
+  imageWidth: number | null,
+  imageHeight: number | null,
+): HandSkeleton | null {
+  const raw = item.keypoints ?? item.landmarks ?? item.points ?? item.pts;
+  if (!Array.isArray(raw)) return null;
+  const parsed: HandPoint[] = [];
+  for (const point of raw) {
+    const p = pointOf(point);
+    if (p !== null) parsed.push(p);
+  }
+  if (parsed.length < 5) return null;
+
+  // 归一化坐标（0～1，允许略微越界）换算到像素
+  const normalized =
+    imageWidth !== null &&
+    imageHeight !== null &&
+    parsed.every((p) => Math.abs(p.x) <= 2 && Math.abs(p.y) <= 2);
+  const points = normalized
+    ? parsed.map((p) => ({ x: p.x * imageWidth, y: p.y * imageHeight }))
+    : parsed;
+
+  // handedness 可能是字符串，也可能是 { label, score } 对象
+  const handMeta = isObject(item.handedness) ? item.handedness : null;
+  let score = pickNumber(item, ["score", "confidence", "confidence_score"]);
+  if (score === null && handMeta !== null) score = pickNumber(handMeta, ["score", "confidence"]);
+  if (score !== null && score > 1 && score <= 100) score /= 100;
+  const handedness =
+    (handMeta === null ? null : pickString(handMeta, ["label", "name", "handedness"])) ??
+    pickString(item, ["handedness", "hand", "label", "type", "class_name"]);
+
+  // 手部外接框（b-box 用 bbox_xyxy 这种四个数的数组表示）
+  const rawBox = item.bbox_xyxy ?? item.bbox;
+  let bbox: HandSkeleton["bbox"] = null;
+  const fromArray = boxFromArray(rawBox);
+  if (fromArray !== null) {
+    bbox =
+      normalized && imageWidth !== null && imageHeight !== null
+        ? {
+            x1: fromArray.x1 * imageWidth,
+            y1: fromArray.y1 * imageHeight,
+            x2: fromArray.x2 * imageWidth,
+            y2: fromArray.y2 * imageHeight,
+          }
+        : fromArray;
+  }
+
+  return { points, bbox, score, handedness };
+}
+
 /** 解析一条 frame 消息；summary / 控制消息 / 非法消息返回 null */
 export function parseAlgoFrame(input: unknown): AlgoFrame | null {
   // 管理服务 hub 的推送外层：{ topic, data, sent_at }
@@ -148,10 +250,13 @@ export function parseAlgoFrame(input: unknown): AlgoFrame | null {
 
   const chicken = isObject(raw.chicken_result) ? raw.chicken_result : null;
   const detections = detectionsOf(raw);
+  const rawHands = handsOf(raw);
   const frameId = asNumber(raw.frame_id) ?? (chicken === null ? null : asNumber(chicken.source_frame_id));
 
-  // 只接受真正的帧消息：至少要有帧号、检测数组或 chicken_result
-  if (frameId === null && detections.length === 0 && chicken === null) return null;
+  // 只接受真正的帧消息：至少要有帧号、检测数组、chicken_result 或手部结果
+  if (frameId === null && detections.length === 0 && chicken === null && rawHands.length === 0) {
+    return null;
+  }
 
   const boxes: Detection[] = [];
   for (const item of detections) {
@@ -160,5 +265,12 @@ export function parseAlgoFrame(input: unknown): AlgoFrame | null {
     if (detection !== null) boxes.push(detection);
   }
 
-  return { frameId, imageWidth, imageHeight, boxes, receivedAt: Date.now() };
+  const hands: HandSkeleton[] = [];
+  for (const item of rawHands) {
+    if (!isObject(item)) continue;
+    const hand = toHand(item, imageWidth, imageHeight);
+    if (hand !== null) hands.push(hand);
+  }
+
+  return { frameId, imageWidth, imageHeight, boxes, hands, receivedAt: Date.now() };
 }

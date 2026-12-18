@@ -4,7 +4,7 @@ import { styled } from "@mui/material/styles";
 import theme, { HUD } from "./theme/theme";
 import AppBar from "./components/AppBar/AppBar";
 import VideoPanel, { type CameraEye } from "./components/VideoPanel/VideoPanel";
-import LiveFeed from "./components/VideoPanel/LiveFeed";
+import HandView from "./components/VideoPanel/HandView";
 import ViewerPanel from "./components/Viewer/ViewerPanel";
 import DevicePage from "./components/DeviceStatus/DevicePage";
 import PairingPage from "./components/Pairing/PairingPage";
@@ -206,9 +206,14 @@ function AppContent({ role, onLogout }: AppContentProps) {
       state: displayState(item),
     }));
   }, [devices, feed.devices]);
-  /** 可预览设备：已配对、在线且非故障 */
+  /** 可预览设备：顶栏选择器只允许 paired 且在线的设备（业务约束） */
   const connectedDevices = useMemo(
     () => allDevices.filter((d) => d.paired && d.online && d.state !== "fault"),
+    [allDevices],
+  );
+  /** 首页实际候选：在线即可尝试渲染，未配对/故障的也让 WHEP 播放器自己决定能不能出画面 */
+  const previewDevices = useMemo(
+    () => allDevices.filter((d) => d.online),
     [allDevices],
   );
 
@@ -225,14 +230,14 @@ function AppContent({ role, onLogout }: AppContentProps) {
       /* 隐私模式下写入失败时仅保留内存状态 */
     }
   }, [devices]);
-  /** 顶栏选中的设备；失效或未选时回落到第一台 */
+  /** 顶栏选中的设备；失效或未选时回落到第一台（优先 paired） */
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   /** 自增信号：配对页点「新建任务」时让任务页切到新建任务 */
   const [newTaskSignal, setNewTaskSignal] = useState(0);
   const activeDeviceId =
-    selectedDeviceId && connectedDevices.some((d) => d.id === selectedDeviceId)
+    selectedDeviceId && previewDevices.some((d) => d.id === selectedDeviceId)
       ? selectedDeviceId
-      : (connectedDevices[0]?.id ?? null);
+      : (connectedDevices[0]?.id ?? previewDevices[0]?.id ?? null);
   /** 首页无画面时的原因提示：未接入 / 未配对 / 已配对但不可用 */
   const emptyHint =
     allDevices.length === 0
@@ -318,7 +323,7 @@ function AppContent({ role, onLogout }: AppContentProps) {
       />
 
       {page === "main" ? (
-        connectedDevices.length > 0 ? (
+        previewDevices.length > 0 ? (
           <MediaRow>
             <VideoColumn $grow={expandedEye ? 1 : 2}>
               <VideoPanel
@@ -332,12 +337,7 @@ function AppContent({ role, onLogout }: AppContentProps) {
                 <ViewerPanel mode="手部图" />
               ) : (
                 <HandStage>
-                  <LiveFeed
-                    deviceId={activeDeviceId}
-                    eye="left"
-                    alt={`${activeDeviceId} 手部图（左目实时画面）`}
-                    demoSrc="/modules/main.png"
-                  />
+                  <HandView />
                   <HandTag>手部图</HandTag>
                 </HandStage>
               )}

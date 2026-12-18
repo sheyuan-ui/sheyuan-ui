@@ -4,8 +4,9 @@ import { parseAlgoFrame, type AlgoFrame } from "./frames";
 export type AlgoStatus = "off" | "connecting" | "live" | "error";
 
 /**
- * 订阅算法端 frame 结果。
+ * 订阅算法结果 WS。
  *
+ * - URL 自带 ?topics=algorithm.result，Hub 初始订阅就包含这个 topic，不需要 subscribe_frames
  * - 结果放在 ref 里，供绘制循环直接读取，避免 30 FPS 触发 React 重渲染
  * - 目标数每 500ms 更新一次，仅用于状态标签
  * - 断线每 2 秒自动重连
@@ -16,7 +17,7 @@ export function useAlgorithmFrames(url: string, enabled: boolean) {
   const [targets, setTargets] = useState(0);
   const [ageMs, setAgeMs] = useState<number | null>(null);
 
-  // 每秒刷新一次“距上一帧”的时长，供状态标签判断是否还在出结果
+  // 每秒刷新一次"距上一帧"的时长，供状态标签判断是否还在出结果
   useEffect(() => {
     if (!enabled) return;
     const timer = window.setInterval(() => {

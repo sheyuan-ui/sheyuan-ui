@@ -4,38 +4,28 @@ import Hls from "hls.js";
 import { USE_MOCK } from "../../api/client";
 import { HUD } from "../../theme/theme";
 import ShotPanel from "../Hud/ShotPanel";
-import { useDetection } from "../../detect/useDetection";
-import { paintDetections } from "../../detect/overlay";
-import { useAlgorithmFrames } from "../../algo/useAlgorithmFrames";
 import { MsePlayer } from "../../player/mse";
-import { WhepDirectPlayer } from "../../player/whep";
-import { algoWsUrl, whepUrlTemplate } from "../../config/runtime";
-import type { Detection } from "../../detect/yolo";
+import { WhepPlayer, iceServersFromEnv } from "../../player/whep";
+import { sharedVideo } from "../../player/sharedVideo";
 
 type Transport = "whep" | "mse" | "hls";
 
 /**
- * 传输优先级：WHEP 直连板端 MediaMTX（延迟最低）→ MSE（go2rtc）→ HLS。
+ * 传输优先级：WHEP（通过管理服务 preview offer 协商）→ MSE（go2rtc）→ HLS。
  * VITE_STREAM_TRANSPORT 可强制指定 hls/mse/whep。
  */
 function pickTransport(): Transport {
   const mode = (import.meta.env.VITE_STREAM_TRANSPORT ?? "").trim().toLowerCase();
-  const hasWhep = whepUrlTemplate() !== "";
   const hasMse = (import.meta.env.VITE_MSE_URL ?? "").trim() !== "";
   if (mode === "hls") return "hls";
   if (mode === "mse" && hasMse) return "mse";
-  if (mode === "whep" && hasWhep) return "whep";
-  if (hasWhep) return "whep";
-  if (hasMse) return "mse";
-  return "hls";
+  // WHEP 通过管理服务 preview offer，永远可用（只要平板 server 活着）
+  if (mode === "whep") return "whep";
+  // 默认 WHEP，退化到 MSE/HLS
+  return hasMse ? "whep" : "whep";
 }
 
-/** 失败时逐级降级，保证最终一定能出画面 */
-function nextTransport(current: Transport): Transport {
-  const hasMse = (import.meta.env.VITE_MSE_URL ?? "").trim() !== "";
-  if (current === "whep" && hasMse) return "mse";
-  return "hls";
-}
+/** 失败不再降级：只走 WHEP 主链路，失败就明确提示 */
 
 export type CameraEye = "left" | "right";
 
@@ -156,22 +146,6 @@ const ModeTag = styled("span")({
   pointerEvents: "none",
 });
 
-/** 检测状态标签：左下角显示推理状态与目标数 */
-const DetTag = styled("span")({
-  position: "absolute",
-  left: 12,
-  bottom: 10,
-  zIndex: 7,
-  padding: "1px 6px",
-  borderRadius: 4,
-  border: `1px solid ${HUD.lineSoft}`,
-  backgroundColor: "rgba(4, 9, 15, 0.6)",
-  fontSize: 10,
-  letterSpacing: 0.6,
-  color: HUD.cyan,
-  pointerEvents: "none",
-});
-
 /** 把源视频的一块区域等比缩放（contain）居中绘制到画布 */
 function paintHalf(
   canvas: HTMLCanvasElement | null,
@@ -221,26 +195,17 @@ function SbsLive({
   const [latency, setLatency] = useState<number | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [transport, setTransport] = useState<Transport>(pickTransport);
+  /** WHEP 断流后自动重连：每次失败自增，触发播放器重建 */
+  const [attempt, setAttempt] = useState(0);
+  const retryTimer = useRef(0);
 
-  // T12 检测叠加：默认关闭；VITE_DETECT=true 时启用 YOLOv8n 推理
-  const DETECT_ON = import.meta.env.VITE_DETECT === "true";
-  // 算法端检测框：默认开启，由板端算法结果推送；VITE_ALGO_OVERLAY=false 关闭
-  const ALGO_ON = (import.meta.env.VITE_ALGO_OVERLAY ?? "true") !== "false";
-  const algo = useAlgorithmFrames(algoWsUrl(), ALGO_ON);
-  const algoLatestRef = useRef(algo.latestRef);
-  algoLatestRef.current = algo.latestRef;
-  const det = useDetection({
-    modelUrl: import.meta.env.VITE_MODEL_URL || "/models/yolov8n.onnx",
-    enabled: DETECT_ON,
-  });
-  const detectionsRef = useRef<Detection[]>([]);
-  const detectFnRef = useRef(det.detect);
+  // 主画面视频元素对外共享：右侧「手部图」复用它，不再另建一路 WebRTC 会话
   useEffect(() => {
-    detectionsRef.current = det.detections;
-  }, [det.detections]);
-  useEffect(() => {
-    detectFnRef.current = det.detect;
-  }, [det.detect]);
+    sharedVideo.element = videoRef.current;
+    return () => {
+      sharedVideo.element = null;
+    };
+  }, []);
 
   const stateOf = (eye: CameraEye): EyeState =>
     expanded === null ? "dual" : expanded === eye ? "expanded" : "collapsed";
@@ -250,42 +215,47 @@ function SbsLive({
     setTransport(pickTransport());
   }, [deviceId]);
 
-  // 单例播放器：WHEP 直连板端 MediaMTX → 失败降级 MSE → 再降级 HLS
+  // 单例播放器：只走 WHEP 直连板端 MediaMTX，不再降级 MSE/HLS
   useEffect(() => {
     const video = videoRef.current;
     if (video === null) return;
     setLatency(null);
 
-    const failToNext = (message: string) => {
+    const failWith = (message: string) => {
       setLatency(null);
-      const next = nextTransport(transport);
-      if (next !== transport) setTransport(next);
-      else setNote(message);
+      setNote(message);
+    };
+
+    /** 断流/失败后 1.5 秒重建 WHEP 会话（不降级到其它通道） */
+    const scheduleRetry = (message: string) => {
+      failWith(message);
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = window.setTimeout(() => setAttempt((n) => n + 1), 1500);
     };
 
     if (transport === "whep") {
-      const tpl = whepUrlTemplate();
-      if (tpl !== "") {
-        setNote("WHEP · 连接中…");
-        const player = new WhepDirectPlayer({
-          url: tpl.replace("{deviceId}", encodeURIComponent(deviceId)),
-          video,
-          callbacks: {
-            onPhase: (phase) => {
-              if (phase === "live") setNote(null);
-              else if (phase === "stalled") setNote("WHEP · 断流，重连中…");
-            },
-            onStats: (stats) => {
-              if (stats.latencyMs !== null) setLatency(stats.latencyMs / 1000);
-            },
-            onFailure: (failure) => failToNext(`WHEP 失败：${failure.message}`),
+      setNote("WHEP · 连接中…");
+      const player = new WhepPlayer({
+        deviceId,
+        video,
+        iceServers: iceServersFromEnv(),
+        callbacks: {
+          onPhase: (phase) => {
+            if (phase === "live") setNote(null);
+            else if (phase === "stalled") setNote("WHEP · 断流，重连中…");
           },
-        });
-        void player.start();
-        return () => {
-          void player.stop();
-        };
-      }
+          onStats: (stats) => {
+            if (stats.latencyMs !== null) setLatency(stats.latencyMs / 1000);
+          },
+          onFailure: (failure) =>
+            scheduleRetry(`WHEP 断流：${failure.message}，正在重连…`),
+        },
+      });
+      void player.start();
+      return () => {
+        window.clearTimeout(retryTimer.current);
+        void player.stop();
+      };
     }
 
     const mseTpl = (import.meta.env.VITE_MSE_URL ?? "").trim();
@@ -306,7 +276,7 @@ function SbsLive({
           onStats: (stats) => {
             if (stats.latencyMs !== null) setLatency(stats.latencyMs / 1000);
           },
-          onFailure: (failure) => failToNext(`MSE 失败：${failure.message}`),
+          onFailure: (failure) => failWith(`MSE 失败：${failure.message}`),
         },
       });
       void player.start();
@@ -376,15 +346,13 @@ function SbsLive({
       if (timer !== 0) window.clearInterval(timer);
       if (hls !== null) hls.destroy();
     };
-  }, [deviceId, transport]);
+  }, [deviceId, transport, attempt]);
 
-  // 绘制循环：仅在视频帧推进时重绘，两路取同一帧的左右半；
-  // 每 ~333ms 对左半屏跑一次检测，结果叠加到左右目画布。
+  // 绘制循环：仅在视频帧推进时重绘，两路取同一帧的左右半，画面保持原始不叠加检测；
+  // 检测与手部骨架统一画在右侧「手部图」。
   useEffect(() => {
     let raf = 0;
     let lastTime = -1;
-    let lastDet = 0;
-    const DET_INTERVAL_MS = 333;
     const loop = () => {
       const src = videoRef.current;
       if (src !== null && src.videoWidth > 0) {
@@ -394,31 +362,9 @@ function SbsLive({
           const w = src.videoWidth;
           const h = src.videoHeight;
           const half = w / 2;
-          paintHalf(leftCanvasRef.current, src, 0, 0, half, h);
-          paintHalf(rightCanvasRef.current, src, half, 0, half, h);
-
-          // 检测框叠加：优先用算法端结果（坐标与算法输入图一致），没有新鲜结果时回退本地推理
-          const algoFrame = algoLatestRef.current.current;
-          const fresh = algoFrame !== null && Date.now() - algoFrame.receivedAt <= 1500;
-          if (ALGO_ON && fresh && algoFrame.boxes.length > 0) {
-            const sw = algoFrame.imageWidth ?? half;
-            const sh = algoFrame.imageHeight ?? h;
-            paintDetections(leftCanvasRef.current, algoFrame.boxes, sw, sh);
-            paintDetections(rightCanvasRef.current, algoFrame.boxes, sw, sh);
-          } else if (DETECT_ON) {
-            const boxes = detectionsRef.current;
-            if (boxes.length > 0) {
-              paintDetections(leftCanvasRef.current, boxes, half, h);
-              paintDetections(rightCanvasRef.current, boxes, half, h);
-            }
-          }
-
-          // 抽帧推理：时间节流，避免抢占解码/渲染
-          const now = performance.now();
-          if (DETECT_ON && now - lastDet >= DET_INTERVAL_MS) {
-            lastDet = now;
-            detectFnRef.current(src, half, h, 0, 0);
-          }
+          // 板端拼接流是「右目在前、左目在后」，与算法端 crop 的假设相反，这里按实际画面标注
+          paintHalf(leftCanvasRef.current, src, half, 0, half, h);
+          paintHalf(rightCanvasRef.current, src, 0, 0, half, h);
         }
       }
       raf = requestAnimationFrame(loop);
@@ -442,31 +388,6 @@ function SbsLive({
         <ModeTag>{transport.toUpperCase()} · 延迟 {latency.toFixed(1)}s</ModeTag>
       ) : note !== null ? (
         <ModeTag>{note}</ModeTag>
-      ) : null}
-      {ALGO_ON ? (
-        <DetTag>
-          {algo.status === "off"
-            ? "ALGO · 未配置"
-            : algo.status === "error"
-              ? "ALGO · 已断开"
-              : algo.status === "connecting"
-                ? "ALGO · 连接中…"
-                : algo.ageMs === null || algo.ageMs > 3000
-                  ? "ALGO · 等待帧"
-                  : algo.targets > 0
-                    ? `ALGO · ${algo.targets} 目标`
-                    : "ALGO · 无目标"}
-        </DetTag>
-      ) : DETECT_ON ? (
-        <DetTag>
-          {det.error
-            ? "DET · 加载失败"
-            : !det.ready
-              ? "DET · 加载中…"
-              : det.running
-                ? "DET · 推理中"
-                : `DET · ${det.detections.length} 目标`}
-        </DetTag>
       ) : null}
     </>
   );

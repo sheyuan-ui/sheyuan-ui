@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createReadStream, existsSync, statSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import {
   createServer,
   type IncomingMessage,
@@ -144,6 +146,14 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
   const server = createServer((req, res) => {
     void handleRequest(req, res);
   });
+  // 前端静态目录：HELMET_HUB_WEB_DIST 显式指定，否则默认 ../web-dist
+  // （相对于启动目录，通常是 helmet-hub/server/）
+  const webDist =
+    process.env.HELMET_HUB_WEB_DIST?.trim() || resolve("../web-dist");
+  const webDistExists = existsSync(webDist);
+  if (webDistExists) {
+    options.logger?.(`[static] 前端目录 ${webDist} 就绪`);
+  }
   const hub = new Hub({
     token: options.token,
     // JWT 放在订阅消息中，不放 URL；每次转发重新校验，过期后停止推送。
@@ -207,6 +217,82 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     return { code: record.code, deviceId: record.device_id };
   }
 
+  /** 尝试从 web-dist serve 静态文件。返回 true 表示已响应，false 表示跳过 */
+  function tryServeStatic(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+  ): boolean {
+    // 只处理 GET/HEAD，且跳过 API/WS/设备路径
+    if (req.method !== "GET" && req.method !== "HEAD") return false;
+    if (pathname.startsWith("/api") || pathname.startsWith("/ws") || pathname === "/device") {
+      return false;
+    }
+
+    const safe = pathname === "/" ? "/index.html" : pathname;
+    const target = join(webDist, safe);
+    // 防路径穿越：必须在 webDist 内部
+    const rel = relative(webDist, target);
+    if (rel.startsWith("..") || rel.startsWith(sep)) return false;
+
+    try {
+      const st = statSync(target);
+      if (st.isDirectory()) {
+        res.writeHead(302, { location: `${pathname.replace(/\/$/, "")}/index.html` });
+        res.end();
+        return true;
+      }
+      res.writeHead(200, {
+        "content-type": mimeOf(target),
+        "content-length": st.size.toString(),
+        "cache-control": target.includes("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache",
+      });
+      if (req.method !== "HEAD") {
+        createReadStream(target).pipe(res);
+      } else {
+        res.end();
+      }
+      return true;
+    } catch {
+      // 文件不存在 → SPA fallback：返回 index.html
+      const indexPath = join(webDist, "index.html");
+      try {
+        const st = statSync(indexPath);
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-length": st.size.toString(),
+          "cache-control": "no-cache",
+        });
+        if (req.method !== "HEAD") createReadStream(indexPath).pipe(res);
+        else res.end();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  function mimeOf(path: string): string {
+    const ext = path.split(".").pop()?.toLowerCase() ?? "";
+    return {
+      html: "text/html; charset=utf-8",
+      js: "application/javascript; charset=utf-8",
+      css: "text/css; charset=utf-8",
+      json: "application/json",
+      svg: "image/svg+xml",
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      gif: "image/gif",
+      webp: "image/webp",
+      woff2: "font/woff2",
+      woff: "font/woff",
+      gltf: "model/gltf+json",
+    }[ext] ?? "application/octet-stream";
+  }
+
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const requestId = readHeader(req.headers, "x-request-id") ?? randomUUID();
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -231,6 +317,12 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     let actor: AuthUser | null = null;
 
     try {
+      // 静态文件服务：web-dist 目录存在时，优先 serve 前端（SPA 同源）
+      if (webDistExists) {
+        const served = tryServeStatic(req, res, url.pathname);
+        if (served) return;
+      }
+
       if (url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(DEMO_HTML);

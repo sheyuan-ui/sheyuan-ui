@@ -52,6 +52,12 @@ export interface AlgorithmReceiverOptions {
   maxPayloadBytes?: number;
   /** 统计日志间隔，默认 5 秒 */
   statsIntervalMs?: number;
+  /**
+   * 卡顿判定：连接存在但连续这么多毫秒收不到任何消息就断开它，让算法端重连。
+   * 平板被系统冻结/接收窗口塞满时 TCP 不会报错，只会一直卡住，
+   * 必须由应用层主动拆连接才能恢复。0 表示关闭。默认 12 秒。
+   */
+  stallTimeoutMs?: number;
   logger?: (message: string) => void;
   /** 下游处理：接收完整 JSON，异常不影响后续消息 */
   onResult?: (result: AlgorithmResult) => void;
@@ -61,6 +67,7 @@ const DEFAULT_PORT = 8765;
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_MAX_PAYLOAD = 256 * 1024;
 const DEFAULT_STATS_INTERVAL = 5000;
+const DEFAULT_STALL_TIMEOUT = 12_000;
 
 function toText(data: RawData): string {
   if (Array.isArray(data)) return Buffer.concat(data).toString("utf8");
@@ -76,7 +83,7 @@ function toText(data: RawData): string {
  */
 export class AlgorithmReceiver {
   private readonly options: Required<
-    Pick<AlgorithmReceiverOptions, "port" | "host" | "maxPayloadBytes" | "statsIntervalMs">
+    Pick<AlgorithmReceiverOptions, "port" | "host" | "maxPayloadBytes" | "statsIntervalMs" | "stallTimeoutMs">
   > &
     Pick<AlgorithmReceiverOptions, "path">;
   private readonly logger: (message: string) => void;
@@ -84,6 +91,7 @@ export class AlgorithmReceiver {
 
   private wss: WebSocketServer | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private watchdog: NodeJS.Timeout | null = null;
   private latestResult: AlgorithmResult | null = null;
 
   private connections = 0;
@@ -93,6 +101,10 @@ export class AlgorithmReceiver {
   private handlerErrors = 0;
   private lastFrameId: number | null = null;
   private lastMessageAt: string | null = null;
+  /** 最近一条消息的本地时间戳，供卡顿看门狗判断 */
+  private lastMessageAtMs = Date.now();
+  /** 上次因卡顿主动断开的时间，避免反复刷日志 */
+  private lastStallKickMs = 0;
 
   /** 统计窗口：用于计算接收速率 */
   private windowCount = 0;
@@ -105,6 +117,7 @@ export class AlgorithmReceiver {
       path: options.path,
       maxPayloadBytes: options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD,
       statsIntervalMs: options.statsIntervalMs ?? DEFAULT_STATS_INTERVAL,
+      stallTimeoutMs: options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT,
     };
     this.logger = options.logger ?? ((message) => console.error(message));
     this.onResult = options.onResult;
@@ -141,6 +154,11 @@ export class AlgorithmReceiver {
     this.windowStart = Date.now();
     this.timer = setInterval(() => this.logStats(), this.options.statsIntervalMs);
     this.timer.unref();
+    if (this.options.stallTimeoutMs > 0) {
+      this.lastMessageAtMs = Date.now();
+      this.watchdog = setInterval(() => this.checkStall(), 2000);
+      this.watchdog.unref();
+    }
 
     return this.address();
   }
@@ -149,6 +167,10 @@ export class AlgorithmReceiver {
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.watchdog !== null) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
     }
     const wss = this.wss;
     if (wss === null) return;
@@ -222,6 +244,7 @@ export class AlgorithmReceiver {
     this.totalMessages += 1;
     this.windowCount += 1;
     this.lastMessageAt = new Date().toISOString();
+    this.lastMessageAtMs = Date.now();
     if (typeof result.frame_id === "number") this.lastFrameId = result.frame_id;
     this.latestResult = result;
 
@@ -233,6 +256,27 @@ export class AlgorithmReceiver {
       const message = error instanceof Error ? error.message : String(error);
       this.logger(`[算法结果] 下游处理异常（累计 ${this.handlerErrors}）：${message}`);
     }
+  }
+
+  /**
+   * 卡顿看门狗：连接还在、却连续收不到消息，说明这条 TCP 已经僵住
+   * （对端被冻结或接收窗口塞满时内核不会报错）。
+   * 主动断开后算法端会重连，十几秒内就能恢复出帧。
+   */
+  private checkStall(): void {
+    const wss = this.wss;
+    if (wss === null || wss.clients.size === 0) return;
+    const now = Date.now();
+    if (now - this.lastMessageAtMs <= this.options.stallTimeoutMs) return;
+    if (now - this.lastStallKickMs <= this.options.stallTimeoutMs) return;
+    this.lastStallKickMs = now;
+    const clients = wss.clients.size;
+    this.logger(
+      `[算法结果] 连续 ${Math.round((now - this.lastMessageAtMs) / 1000)} 秒没有结果，` +
+        `断开 ${clients} 个僵住连接等待重连`,
+    );
+    for (const client of wss.clients) client.terminate();
+    this.lastMessageAtMs = now;
   }
 
   private recordParseError(reason: string): void {
