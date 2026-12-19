@@ -338,7 +338,8 @@ export const DEVICE_SIM_HTML = `<!doctype html>
       end_job: "结束任务",
       snapshot: "抓拍",
       sync_time: "校时",
-      reboot: "重启"
+      reboot: "重启",
+      announce_score: "播报评分"
     };
     return map[action] || action;
   }

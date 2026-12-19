@@ -311,7 +311,9 @@ export type CommandAction =
   | "end_job"
   | "snapshot"
   | "sync_time"
-  | "reboot";
+  | "reboot"
+  /** 评分播报：管理服务在评分首次落库后入队，随指令推送带 total_score */
+  | "announce_score";
 
 /** 五种结果，超时与拒绝必须可区分，否则界面无法给出正确提示 */
 export type CommandOutcome =

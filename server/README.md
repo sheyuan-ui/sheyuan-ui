@@ -156,18 +156,18 @@ repos.events.review(eventId, {
 
 ## 算法结果接收（WebSocket Server）
 
-算法端（Chicken YOLO11n + MediaPipe）作为 Client 连接本服务，按 25～30 FPS 推送单条融合结果 JSON；
-这里只接收、解析、统计并转发到 `algorithm.result` 主题，不做 ACK、不做断线补传。
-
-单独启动接收端（不依赖数据库）：
+算法端（Chicken YOLO11n + MediaPipe）作为 Client 连接本服务 8765 端口，按 25～30 FPS 推送单条融合结果 JSON。
+接收端随管理服务一起启动：帧结果只解析、统计并转发到 `algorithm.result` 主题，不落库、不做逐帧 ACK、不做断线补传；
+同一条连接还承载设备码鉴权（URL 查询参数或 `hello` 消息）、评分提交（`summary` → `summary_ack` / `error`）与
+会话收口时的下行 `job_end`。评分首次落库后经 `/device` 下发 `announce_score` 指令。完整协议见仓库根目录
+《算法结果输出与评分对接说明》与《作业评分播报对接说明》。
 
 ```bash
-npm run algorithm                                  # 默认 ws://0.0.0.0:8765
-HELMET_HUB_ALGORITHM_PORT=9000 npm run algorithm    # 换端口
+npm run serve                                      # 随管理服务启动，默认 ws://0.0.0.0:8765
 ```
 
-随管理服务一起启动：`npm run serve` 会同时监听 `8765`，结果经 `/ws` 的 `algorithm.result`
-主题推给订阅方；设 `HELMET_HUB_ALGORITHM=off` 可关闭。
+`npm run algorithm` 仅启动独立接收端做帧转发诊断（不依赖数据库，无鉴权、不处理评分、不下发 `job_end`），
+`HELMET_HUB_ALGORITHM_PORT=9000` 可换端口。随管理服务启动时设 `HELMET_HUB_ALGORITHM=off` 可关闭接收端。
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |

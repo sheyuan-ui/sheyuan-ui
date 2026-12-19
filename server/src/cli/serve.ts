@@ -1,8 +1,6 @@
 import { resolve } from "node:path";
-import { AlgorithmReceiver } from "../algorithm/receiver.ts";
-import { WS_TOPICS } from "../contracts/api.ts";
 import { migrate, openDatabase } from "../db/index.ts";
-import { createHelmetServer } from "../server/index.ts";
+import { createHelmetServer, type AlgorithmReceiverServerOptions } from "../server/index.ts";
 
 const dbPath = process.env.HELMET_HUB_DB ?? resolve(import.meta.dirname, "../../data/helmet-hub.db");
 const uploadDir =
@@ -33,6 +31,19 @@ function intEnv(name: string): number | undefined {
   return value;
 }
 
+/** 算法结果接收端（8765）：默认开，HELMET_HUB_ALGORITHM=off 关闭 */
+function algorithmEnv(): AlgorithmReceiverServerOptions | undefined {
+  if (process.env.HELMET_HUB_ALGORITHM === "off") return undefined;
+  const algorithmPort = Number(process.env.HELMET_HUB_ALGORITHM_PORT ?? 8765);
+  if (!Number.isInteger(algorithmPort) || algorithmPort < 0 || algorithmPort > 65_535) {
+    throw new Error(`HELMET_HUB_ALGORITHM_PORT 不合法：${process.env.HELMET_HUB_ALGORITHM_PORT ?? ""}`);
+  }
+  return {
+    port: algorithmPort,
+    host: process.env.HELMET_HUB_ALGORITHM_HOST ?? "0.0.0.0",
+  };
+}
+
 const app = createHelmetServer({
   db,
   uploadDir,
@@ -48,6 +59,7 @@ const app = createHelmetServer({
   maxMessageBytes: intEnv("HELMET_HUB_MAX_MESSAGE_BYTES"),
   // 预览网关读 HELMET_HUB_MEDIA_GATEWAY_URL / _TIMEOUT_MS / HELMET_HUB_ICE_SERVERS，未配置时为占位实现
   previewTtlMs: intEnv("HELMET_HUB_PREVIEW_TTL_MS"),
+  algorithm: algorithmEnv(),
   logger: (message) => console.error(message),
 });
 const address = await app.listen(port, host);
@@ -57,21 +69,9 @@ console.log(`WebSocket：ws://${host}:${address.port}/ws`);
 console.log(`信令通道：ws://${host}:${address.port}/ws/signal`);
 console.log(`数据库：${dbPath}`);
 console.log(`上传目录：${uploadDir}`);
-
-// 算法结果接收端：算法端作为 WebSocket Client 推送到此端口，结果转发到 hub 的 algorithm.result 主题
-let algorithm: AlgorithmReceiver | undefined;
-if (process.env.HELMET_HUB_ALGORITHM !== "off") {
-  const algorithmPort = Number(process.env.HELMET_HUB_ALGORITHM_PORT ?? 8765);
-  if (!Number.isInteger(algorithmPort) || algorithmPort < 0 || algorithmPort > 65_535) {
-    throw new Error(`HELMET_HUB_ALGORITHM_PORT 不合法：${process.env.HELMET_HUB_ALGORITHM_PORT ?? ""}`);
-  }
-  algorithm = new AlgorithmReceiver({
-    port: algorithmPort,
-    host: process.env.HELMET_HUB_ALGORITHM_HOST ?? "0.0.0.0",
-    logger: (message) => console.error(message),
-    onResult: (result) => app.hub.publish(WS_TOPICS.algorithmResult, result),
-  });
-  const algorithmAddress = await algorithm.start();
+// 算法结果接收端：算法端作为 WebSocket Client 推送到此端口，帧结果转发到 algorithm.result，评分在本连接上落库
+const algorithmAddress = app.algorithm?.getAddress();
+if (algorithmAddress !== null && algorithmAddress !== undefined) {
   console.log(`算法结果接收：ws://${algorithmAddress.address}:${algorithmAddress.port}`);
 }
 
@@ -80,7 +80,6 @@ async function shutdown(signal: string): Promise<void> {
   if (closing) return;
   closing = true;
   console.log(`收到 ${signal}，正在关闭…`);
-  await algorithm?.stop();
   await app.close();
   db.close();
   process.exit(0);

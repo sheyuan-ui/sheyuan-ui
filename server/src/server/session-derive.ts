@@ -53,12 +53,28 @@ export interface ReconcileOptions {
   now?: Date;
   graceMs?: number;
   logger?: (message: string) => void;
+  onSessionEnded?: SessionEndedListener;
 }
 
 export interface ReconcileResult {
   sessions_ended: number;
   jobs_completed: number;
 }
+
+/** 会话收口事件：通知算法作业结束（job_end）用，不落库 */
+export interface SessionEndedEvent {
+  deviceId: string;
+  jobId: string;
+  sessionId: string;
+  /** 会话结束时刻（服务端时钟） */
+  endedAt: string;
+  /** ended=正常结束；aborted=掉线或离线收口 */
+  status: "ended" | "aborted";
+  endOrigin: "command" | "heartbeat" | "offline" | "manual";
+  endCommandId: string | null;
+}
+
+export type SessionEndedListener = (event: SessionEndedEvent) => void;
 
 function laterOf(a: string, b: string): string {
   return a >= b ? a : b;
@@ -122,19 +138,31 @@ interface EnsureSessionInput {
 }
 
 /** 设备开始作业：没有会话就建；同设备换了任务就先结束旧会话。 */
-function ensureSession(repos: Repositories, input: EnsureSessionInput): boolean {
+function ensureSession(
+  repos: Repositories,
+  input: EnsureSessionInput,
+  onEnded?: SessionEndedListener,
+): boolean {
   const job = repos.jobs.get(input.jobId);
   if (!job || job.status === "cancelled") return false;
 
   const existing = repos.sessions.findActiveByDevice(input.deviceId);
   if (existing) {
     if (existing.job_id === input.jobId) return false;
-    repos.sessions.end(
-      existing.session_id,
-      "ended",
-      laterOf(input.startedAt, existing.started_at),
-      { end_origin: input.origin, end_command_id: input.commandId },
-    );
+    const endedAt = laterOf(input.startedAt, existing.started_at);
+    repos.sessions.end(existing.session_id, "ended", endedAt, {
+      end_origin: input.origin,
+      end_command_id: input.commandId,
+    });
+    onEnded?.({
+      deviceId: input.deviceId,
+      jobId: existing.job_id,
+      sessionId: existing.session_id,
+      endedAt,
+      status: "ended",
+      endOrigin: input.origin,
+      endCommandId: input.commandId,
+    });
     completeJobIfNoActiveSession(repos, existing.job_id);
   }
 
@@ -175,6 +203,7 @@ export function applyCommandResult(
   repos: Repositories,
   command: Command,
   at: string = nowIso(),
+  onEnded?: SessionEndedListener,
 ): void {
   if (command.result.state !== "completed") {
     if (command.action === "start_job" && command.job_id !== null) {
@@ -186,14 +215,18 @@ export function applyCommandResult(
   switch (command.action) {
     case "start_job": {
       if (command.job_id === null) return;
-      ensureSession(repos, {
-        jobId: command.job_id,
-        deviceId: command.device_id,
-        startedAt: at,
-        operatorId: issuedBy(repos, command.command_id),
-        origin: "command",
-        commandId: command.command_id,
-      });
+      ensureSession(
+        repos,
+        {
+          jobId: command.job_id,
+          deviceId: command.device_id,
+          startedAt: at,
+          operatorId: issuedBy(repos, command.command_id),
+          origin: "command",
+          commandId: command.command_id,
+        },
+        onEnded,
+      );
       return;
     }
     case "pause_job": {
@@ -208,15 +241,25 @@ export function applyCommandResult(
       const target = command.session_id !== null
         ? repos.sessions.get(command.session_id)
         : repos.sessions.findActiveByDevice(command.device_id);
+      let ended: SessionEndedEvent | null = null;
       if (target && target.status === "active") {
-        repos.sessions.end(
-          target.session_id,
-          "ended",
-          laterOf(at, target.started_at),
-          { end_origin: "command", end_command_id: command.command_id },
-        );
+        const endedAt = laterOf(at, target.started_at);
+        repos.sessions.end(target.session_id, "ended", endedAt, {
+          end_origin: "command",
+          end_command_id: command.command_id,
+        });
+        ended = {
+          deviceId: target.device_id,
+          jobId: target.job_id,
+          sessionId: target.session_id,
+          endedAt,
+          status: "ended",
+          endOrigin: "command",
+          endCommandId: command.command_id,
+        };
       }
       if (command.job_id !== null) completeJobIfNoActiveSession(repos, command.job_id);
+      if (ended !== null) onEnded?.(ended);
       return;
     }
     default:
@@ -228,7 +271,11 @@ export function applyCommandResult(
  * 心跳兜底：回执丢失时按设备自报的运行态补建/结束会话。
  * 只认任务列表里仍开放的任务，避免把历史任务重新拉起来。
  */
-export function applyHeartbeat(repos: Repositories, input: HeartbeatDeriveInput): void {
+export function applyHeartbeat(
+  repos: Repositories,
+  input: HeartbeatDeriveInput,
+  onEnded?: SessionEndedListener,
+): void {
   const at = input.at ?? nowIso();
   const active = repos.sessions.findActiveByDevice(input.deviceId);
 
@@ -249,21 +296,33 @@ export function applyHeartbeat(repos: Repositories, input: HeartbeatDeriveInput)
       .get(input.deviceId) as unknown as StartCommandRow | undefined;
     if (!candidate) return;
 
-    ensureSession(repos, {
-      jobId: candidate.job_id,
-      deviceId: input.deviceId,
-      startedAt: at,
-      operatorId: candidate.issued_by,
-      origin: "heartbeat",
-      commandId: candidate.command_id,
-    });
+    ensureSession(
+      repos,
+      {
+        jobId: candidate.job_id,
+        deviceId: input.deviceId,
+        startedAt: at,
+        operatorId: candidate.issued_by,
+        origin: "heartbeat",
+        commandId: candidate.command_id,
+      },
+      onEnded,
+    );
     if (input.taskState === "paused") setJobStatus(repos, candidate.job_id, "paused");
     return;
   }
 
   if (input.taskState === "idle" && active) {
-    repos.sessions.end(active.session_id, "ended", laterOf(at, active.started_at), {
-      end_origin: "heartbeat",
+    const endedAt = laterOf(at, active.started_at);
+    repos.sessions.end(active.session_id, "ended", endedAt, { end_origin: "heartbeat" });
+    onEnded?.({
+      deviceId: input.deviceId,
+      jobId: active.job_id,
+      sessionId: active.session_id,
+      endedAt,
+      status: "ended",
+      endOrigin: "heartbeat",
+      endCommandId: null,
     });
     completeJobIfNoActiveSession(repos, active.job_id);
   }
@@ -277,8 +336,10 @@ export function abortSessionsOnDisconnect(
   repos: Repositories,
   deviceId: string,
   at: string = nowIso(),
+  onEnded?: SessionEndedListener,
 ): number {
-  return withTransaction(repos.devices.db, () => {
+  const events: SessionEndedEvent[] = [];
+  const count = withTransaction(repos.devices.db, () => {
     const rows = repos.sessions.db
       .prepare(
         `SELECT session_id, job_id, started_at FROM session
@@ -290,13 +351,25 @@ export function abortSessionsOnDisconnect(
         started_at: string;
       }>;
     for (const row of rows) {
-      repos.sessions.end(row.session_id, "aborted", laterOf(at, row.started_at), {
+      const endedAt = laterOf(at, row.started_at);
+      repos.sessions.end(row.session_id, "aborted", endedAt, {
         end_origin: "offline",
       });
       completeJobIfNoActiveSession(repos, row.job_id);
+      events.push({
+        deviceId,
+        jobId: row.job_id,
+        sessionId: row.session_id,
+        endedAt,
+        status: "aborted",
+        endOrigin: "offline",
+        endCommandId: null,
+      });
     }
     return rows.length;
   });
+  if (onEnded) for (const event of events) onEnded(event);
+  return count;
 }
 
 /**
@@ -324,13 +397,18 @@ export function reconcileDerivedState(
     .all(cutoff) as unknown as ActiveSessionRow[];
 
   for (const row of staleSessions) {
-    repos.sessions.end(
-      row.session_id,
-      "aborted",
-      laterOf(row.last_seen, row.started_at),
-      { end_origin: "offline" },
-    );
+    const endedAt = laterOf(row.last_seen, row.started_at);
+    repos.sessions.end(row.session_id, "aborted", endedAt, { end_origin: "offline" });
     sessionsEnded += 1;
+    options.onSessionEnded?.({
+      deviceId: row.device_id,
+      jobId: row.job_id,
+      sessionId: row.session_id,
+      endedAt,
+      status: "aborted",
+      endOrigin: "offline",
+      endCommandId: null,
+    });
     options.logger?.(
       `设备 ${row.device_id} 离线超过 ${Math.round(graceMs / 1000)} 秒，会话 ${row.session_id} 已结束`,
     );

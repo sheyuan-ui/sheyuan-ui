@@ -315,6 +315,7 @@ export const commandSchema = {
         "snapshot",
         "sync_time",
         "reboot",
+        "announce_score",
       ],
     },
     issued_at: { type: "string", format: "date-time" },

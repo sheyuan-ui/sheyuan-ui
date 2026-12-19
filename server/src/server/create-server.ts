@@ -10,10 +10,12 @@ import {
 import type { AddressInfo } from "node:net";
 import type { AuthUser } from "../auth/roles.ts";
 import { AuthService } from "../auth/service.ts";
+import { AlgorithmReceiver } from "../algorithm/receiver.ts";
 import type { Db } from "../db/index.ts";
 import { nowIso } from "../db/time.ts";
 import { gatewayFromEnv, type MediaGateway } from "../preview/gateway.ts";
 import { createRepositories } from "../repos/index.ts";
+import { handleAlgorithmResult, jobEndMessageFor, verifyAlgorithmDevice } from "./algorithm-ingest.ts";
 import { DEMO_HTML } from "./demo.ts";
 import { createDeviceGateway } from "./device-gateway.ts";
 import { DEVICE_SIM_HTML } from "./device-sim.ts";
@@ -25,7 +27,20 @@ import { recordAccessDenied } from "./middleware/audit.ts";
 import { enforcePolicy, isDeviceRoute, requiredPolicy } from "./middleware/roles.ts";
 import { Router, type DeviceCodeContext, type RequestContext, type RouteResult } from "./router.ts";
 import { SignalChannel } from "./signal.ts";
+import type { SessionEndedListener } from "./session-derive.ts";
 import { createCommandSweeper, createOfflineSweeper, type CommandSweeper, type OfflineSweeper } from "./sweeper.ts";
+
+/** 算法结果接收端（8765）的监听参数；鉴权与评分处理由服务端固定注入 */
+export interface AlgorithmReceiverServerOptions {
+  port?: number;
+  host?: string;
+  /** 单条消息上限，默认 256 KiB */
+  maxPayloadBytes?: number;
+  /** 统计日志间隔，默认 5 秒 */
+  statsIntervalMs?: number;
+  /** 卡顿看门狗超时，0 关闭，默认 12 秒 */
+  stallTimeoutMs?: number;
+}
 
 export interface HelmetServerOptions {
   db: Db;
@@ -60,6 +75,8 @@ export interface HelmetServerOptions {
   mediaGateway?: MediaGateway;
   /** 预览会话有效期，默认 120 秒 */
   previewTtlMs?: number;
+  /** 算法结果接收端（8765）配置；不提供时不启动 */
+  algorithm?: AlgorithmReceiverServerOptions;
 }
 
 export interface HelmetServer {
@@ -71,6 +88,8 @@ export interface HelmetServer {
   sweeper: OfflineSweeper;
   /** 指令超时判定任务：listen 时启动，close 时停止；run() 可手动触发一次 */
   commandSweeper: CommandSweeper;
+  /** 算法结果接收端（8765）；未配置 algorithm 时为 null */
+  algorithm: AlgorithmReceiver | null;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   close(): Promise<void>;
 }
@@ -169,11 +188,33 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     logger: options.logger,
   });
   const previewTtlMs = options.previewTtlMs ?? 120_000;
+  // 算法接收端先建：会话收口时要通过它下发 job_end
+  const algorithm =
+    options.algorithm === undefined
+      ? null
+      : new AlgorithmReceiver({
+          ...options.algorithm,
+          logger: options.logger,
+          verifyDevice: (deviceId, deviceCode) => verifyAlgorithmDevice(repos, deviceId, deviceCode),
+          onResult: (result, context) =>
+            handleAlgorithmResult(hub, repos, result, context, options.logger),
+        });
+  const onSessionEnded: SessionEndedListener = (event) => {
+    if (algorithm === null) return;
+    const message = jobEndMessageFor(event);
+    const sent = algorithm.sendToDevice(event.deviceId, message);
+    options.logger?.(
+      sent
+        ? `已向算法下发 job_end device=${event.deviceId} job_id=${event.jobId} reason=${message.reason}`
+        : `算法连接未就绪，job_end 未送达 device=${event.deviceId} job_id=${event.jobId} reason=${message.reason}`,
+    );
+  };
   const sweeper = createOfflineSweeper(repos, hub, {
     heartbeatIntervalMs: options.heartbeatIntervalMs,
     offlineTimeoutMs: options.offlineTimeoutMs,
     sessionOfflineGraceMs: options.sessionOfflineGraceMs,
     logger: options.logger,
+    onSessionEnded,
   });
   const commandSweeper = createCommandSweeper(repos, hub, {
     intervalMs: options.commandSweepIntervalMs,
@@ -187,6 +228,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     frameRateLimit: options.frameRateLimit,
     maxMessageBytes: options.maxMessageBytes,
     logger: options.logger,
+    onSessionEnded,
   });
 
   // 浏览器 /ws、预览信令 /ws/signal 与设备 /device 共用 8080，按路径分流 upgrade
@@ -435,6 +477,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     signal,
     sweeper,
     commandSweeper,
+    algorithm,
     listen(port = 8080, host = "0.0.0.0") {
       return new Promise<AddressInfo>((resolve, reject) => {
         const onError = (error: Error) => {
@@ -443,17 +486,26 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
         };
         const onListening = () => {
           server.off("error", onError);
-          sweeper.start();
-          commandSweeper.start();
-          // 启动即校正一次：重启前遗留的离线会话与开放性任务不必等下一个周期
-          try {
-            sweeper.run();
-          } catch (error) {
-            options.logger?.(
-              `启动校正失败：${error instanceof Error ? error.message : String(error)}`,
-            );
+          const startBackground = () => {
+            sweeper.start();
+            commandSweeper.start();
+            // 启动即校正一次：重启前遗留的离线会话与开放性任务不必等下一个周期
+            try {
+              sweeper.run();
+            } catch (error) {
+              options.logger?.(
+                `启动校正失败：${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+            resolve(server.address() as AddressInfo);
+          };
+          if (algorithm === null) {
+            startBackground();
+            return;
           }
-          resolve(server.address() as AddressInfo);
+          algorithm.start().then(startBackground, (error: Error) => {
+            server.close(() => reject(error));
+          });
         };
         server.once("error", onError);
         server.once("listening", onListening);
@@ -463,6 +515,7 @@ export function createHelmetServer(options: HelmetServerOptions): HelmetServer {
     async close() {
       sweeper.stop();
       commandSweeper.stop();
+      if (algorithm !== null) await algorithm.stop();
       deviceGateway.close();
       hub.close();
       signal.close();

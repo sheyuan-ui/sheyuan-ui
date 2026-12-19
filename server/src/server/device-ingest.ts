@@ -14,7 +14,12 @@ import type { PresenceRecord } from "../repos/presence.ts";
 import { publishCommandResult } from "./command-events.ts";
 import { HttpError } from "./http-errors.ts";
 import type { Hub } from "./hub.ts";
-import { applyCommandResult, applyHeartbeat } from "./session-derive.ts";
+import {
+  applyCommandResult,
+  applyHeartbeat,
+  type SessionEndedEvent,
+  type SessionEndedListener,
+} from "./session-derive.ts";
 import { asObject, bool, DEVICE_NO_VALUE, enumOf, int, isoStr, strIfProvided } from "./validate.ts";
 
 /**
@@ -225,6 +230,7 @@ export function ingestHeartbeat(
   repos: Repositories,
   hub: Hub,
   status: DeviceStatus,
+  onSessionEnded?: SessionEndedListener,
 ): HeartbeatIngest {
   const deviceId = status.device_id;
   const accepted = repos.devices.upsertStatus(status);
@@ -232,13 +238,19 @@ export function ingestHeartbeat(
   const current = repos.devices.getStatus(deviceId);
 
   if (accepted) {
+    const ended: SessionEndedEvent[] = [];
     withTransaction(repos.devices.db, () => {
-      applyHeartbeat(repos, {
-        deviceId,
-        taskState: status.task_state,
-        at: nowIso(),
-      });
+      applyHeartbeat(
+        repos,
+        {
+          deviceId,
+          taskState: status.task_state,
+          at: nowIso(),
+        },
+        (event) => ended.push(event),
+      );
     });
+    if (onSessionEnded) for (const event of ended) onSessionEnded(event);
   }
   if (cameOnline) {
     const runtime = deriveDeviceState({ status: current, presence });
@@ -271,6 +283,7 @@ export function ingestCommandResult(
   hub: Hub,
   command: Command,
   report: CommandResultReport,
+  onSessionEnded?: SessionEndedListener,
 ): Command {
   if (command.result.state !== "accepted") {
     const replay =
@@ -285,6 +298,7 @@ export function ingestCommandResult(
   }
 
   const receivedAt = nowIso();
+  const ended: SessionEndedEvent[] = [];
   const updated = withTransaction(repos.devices.db, () => {
     const row = repos.commands.setResult(command.command_id, report);
     // 条件更新落空说明 sweeper 已并发改判 timeout
@@ -298,7 +312,7 @@ export function ingestCommandResult(
       target_id: command.command_id,
       detail: { device_id: command.device_id, state: report.state, code: report.code },
     });
-    applyCommandResult(repos, row, receivedAt);
+    applyCommandResult(repos, row, receivedAt, (event) => ended.push(event));
     return row;
   });
   if (updated.result.state !== report.state) {
@@ -309,5 +323,6 @@ export function ingestCommandResult(
   }
 
   publishCommandResult(hub, updated);
+  if (onSessionEnded) for (const event of ended) onSessionEnded(event);
   return updated;
 }

@@ -7,6 +7,7 @@ import {
   DEFAULT_SESSION_OFFLINE_GRACE_MS,
   reconcileDerivedState,
   settleFailedStart,
+  type SessionEndedListener,
 } from "./session-derive.ts";
 
 /** 建议设备每 5 秒心跳一次；离线阈值留出 3 个周期，容忍偶发丢包。 */
@@ -29,6 +30,8 @@ export interface OfflineSweeperOptions {
   /** 设备离线多久后结束其进行中会话，默认 0（掉线即收口） */
   sessionOfflineGraceMs?: number;
   logger?: (message: string) => void;
+  /** 离线宽限收口会话时回调，供通知算法 job_end */
+  onSessionEnded?: SessionEndedListener;
 }
 
 export interface OfflineSweeper {
@@ -88,6 +91,7 @@ export function createOfflineSweeper(
     reconcileDerivedState(repos, {
       graceMs: sessionOfflineGraceMs,
       logger: options.logger,
+      onSessionEnded: options.onSessionEnded,
     });
 
     return events;

@@ -18,6 +18,7 @@ interface CommandRow {
   result_code: string | null;
   result_message: string | null;
   finished_at: string | null;
+  total_score: number | null;
 }
 
 function toCommand(row: CommandRow): Command {
@@ -49,6 +50,8 @@ export interface CommandFilter {
 export interface CommandCreateMeta {
   /** 下发人（人账号 user_id）；设备侧或共享令牌发起时为 null */
   issued_by?: string | null;
+  /** 评分播报指令（announce_score）携带的分数；其他指令为 null */
+  total_score?: number | null;
 }
 
 export class CommandRepository {
@@ -70,8 +73,8 @@ export class CommandRepository {
              expected_task_state_version, action,
              issued_at, expires_at,
              result_state, result_code, result_message, finished_at,
-             issued_by, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             issued_by, created_at, total_score
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           command.command_id,
@@ -89,6 +92,7 @@ export class CommandRepository {
           command.result.finished_at === null ? null : toIso(command.result.finished_at),
           meta.issued_by ?? null,
           nowIso(),
+          meta.total_score ?? null,
         );
     } catch (error) {
       if (isUniqueViolation(error)) throw new ConflictError(`指令已存在：${command.command_id}`);
@@ -105,6 +109,14 @@ export class CommandRepository {
       .prepare("SELECT * FROM command WHERE command_id = ?")
       .get(commandId) as unknown as CommandRow | undefined;
     return row ? toCommand(row) : null;
+  }
+
+  /** 播报指令携带的分数（仅 announce_score 有值）；指令不存在时返回 null */
+  getTotalScore(commandId: string): number | null {
+    const row = this.db
+      .prepare("SELECT total_score FROM command WHERE command_id = ?")
+      .get(commandId) as unknown as { total_score: number | null } | undefined;
+    return row?.total_score ?? null;
   }
 
   /**

@@ -7,7 +7,7 @@ import { nowIso } from "../db/time.ts";
 import { deriveDeviceState } from "../device/state.ts";
 import type { Repositories } from "../repos/index.ts";
 import { jobSnapshotForCommand } from "./command-payload.ts";
-import { onCommandAvailable } from "./command-waiters.ts";
+import { notifyCommandWaiters, onCommandAvailable } from "./command-waiters.ts";
 import {
   DEVICE_OUTCOMES,
   ingestCommandResult,
@@ -16,7 +16,11 @@ import {
 } from "./device-ingest.ts";
 import { HttpError, toErrorPayload } from "./http-errors.ts";
 import type { Hub } from "./hub.ts";
-import { abortSessionsOnDisconnect, deviceHasActiveTask } from "./session-derive.ts";
+import {
+  abortSessionsOnDisconnect,
+  deviceHasActiveTask,
+  type SessionEndedListener,
+} from "./session-derive.ts";
 import { ingestSummary } from "./summary-ingest.ts";
 import { asObject, enumOf, int, isoStr, nullableStr, str, strIfProvided } from "./validate.ts";
 
@@ -74,6 +78,8 @@ export interface DeviceGatewayOptions {
   /** 单条消息字节上限，默认 1 MiB；超出只丢弃该条并回 error，连接保留 */
   maxMessageBytes?: number;
   logger?: (message: string) => void;
+  /** 会话收口（指令结束、心跳 idle、掉线）时回调，供通知算法 job_end */
+  onSessionEnded?: SessionEndedListener;
 }
 
 export interface DeviceGateway {
@@ -187,6 +193,9 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
         issued_at: command.issued_at,
         expires_at: command.expires_at,
         job: jobSnapshotForCommand(repos, command),
+        ...(command.action === "announce_score"
+          ? { total_score: repos.commands.getTotalScore(command.command_id) }
+          : {}),
       });
       if (delivered) session.sent.add(command.command_id);
     }
@@ -312,7 +321,7 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
         model: device?.model ?? previous?.model ?? "unknown",
         firmware_version: device?.firmware_version ?? previous?.firmware_version ?? "unknown",
       });
-      ingestHeartbeat(repos, hub, status);
+      ingestHeartbeat(repos, hub, status, options.onSessionEnded);
     } catch (error) {
       sendError(session.socket, error);
     }
@@ -332,12 +341,18 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
         throw new HttpError("FORBIDDEN", "指令归属其他设备");
       }
 
-      ingestCommandResult(repos, hub, command, {
-        state,
-        code,
-        message,
-        finished_at: finishedAt,
-      });
+      ingestCommandResult(
+        repos,
+        hub,
+        command,
+        {
+          state,
+          code,
+          message,
+          finished_at: finishedAt,
+        },
+        options.onSessionEnded,
+      );
       session.sent.delete(commandId);
     } catch (error) {
       sendError(session.socket, error);
@@ -346,8 +361,10 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
 
   function handleSummary(session: Session, input: Record<string, unknown>): void {
     try {
-      const ack = ingestSummary(repos, session.deviceId, input);
-      send(session.socket, ack);
+      const outcome = ingestSummary(repos, session.deviceId, input);
+      send(session.socket, outcome.ack);
+      // ack 先回，再唤醒推送 announce_score（仅首次落库会入队）
+      if (outcome.announce_command_id !== null) notifyCommandWaiters(session.deviceId);
     } catch (error) {
       sendError(session.socket, error);
     }
@@ -520,7 +537,7 @@ export function createDeviceGateway(options: DeviceGatewayOptions): DeviceGatewa
       if (!closed.skipAbort && !shuttingDown) {
         // 连接断开即按掉线收口进行中的会话；在场状态仍由心跳超时判定
         const lastSeen = repos.presence.get(closed.deviceId)?.last_seen ?? nowIso();
-        abortSessionsOnDisconnect(repos, closed.deviceId, lastSeen);
+        abortSessionsOnDisconnect(repos, closed.deviceId, lastSeen, options.onSessionEnded);
       }
     });
     socket.on("error", () => socket.terminate());
